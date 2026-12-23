@@ -10,10 +10,10 @@ so the reporter's real ``_post`` and its error handling run):
 * the capture-time payload satisfies every constraint of
   ``ReportEventSerializer`` and of the store (no non-finite numbers, NULs or
   lone surrogates, non-blank vocabularies, a uuid or no ``user_id``);
-* a validation rejection (400/413) is bisected: healthy events of the
-  batch are delivered, the rejected one is dropped and counted. A 401, 403,
-  422 (nothing storable: the owner's store may be down), 429, 5xx or a
-  network error keeps the backoff and the buffer.
+* the receiver repairs, before validating, what an older reporter holds.
+
+A batch the receiver still refuses is held whole, as in 0.5.1: a refusal is
+no proof of which event is bad, and dropping on it loses healthy events.
 """
 import decimal
 import io
@@ -81,6 +81,9 @@ def receiver(settings, monkeypatch):
         "NOTIFY": "none",
         "FALLBACK_AFTER_MINUTES": 60,
         "RETRY_BACKOFF": [],
+        # Every event row is kept, so "stored once" can be counted.
+        "EVENTS_PER_ISSUE": 100000,
+        "BUFFER_MAX": 5000,
     }
     client = APIClient()
 
@@ -224,40 +227,119 @@ def test_a_client_reaches_the_5xx_input_with_a_nul_in_the_path(receiver, setting
     assert probe.request_path.startswith("/probe/") and "\x00" not in probe.request_path
 
 
-# ── the backstop: a rejected batch is bisected, not held ────────────────
+# ── a refusal holds the batch; healthy events are never lost ────────────
+#
+# A 400 on one event is no proof that this event is the bad one (an outage
+# that starts or ends mid-attempt, one misconfigured replica of two), so a
+# refused batch is held whole, as in 0.5.1, and the owner counts as down.
 
 
-def _reject_marked(status):
-    def _override(body):
-        events = json.loads(body)["events"]
-        return status if any(e.get("message") == "reject-me" for e in events) else None
+def _drain(receiver, attempts=50):
+    """Deliver what is held, attempt after attempt, until nothing is."""
+    for _ in range(attempts):
+        if transport.deliver([], respect_backoff=False) and not len(transport.buffer):
+            return True
+    return False
 
-    return _override
+
+def _assert_each_stored_once(n):
+    messages = list(ErrorEvent.objects.values_list("message", flat=True))
+    assert sorted(messages) == sorted(f"m-{i}" for i in range(n)), (len(messages), n)
+    assert transport.buffer.dropped == 0
+
+
+def _batch(n):
+    return [{"message": f"m-{i}", "level": "error"} for i in range(n)]
+
+
+@pytest.fixture
+def fallback(settings):
+    sent = []
+    settings.STAPEL_ALERTS = {
+        **settings.STAPEL_ALERTS,
+        "FALLBACK_AFTER_MINUTES": 0,
+        "NOTIFY": lambda subject, body: sent.append(subject) or True,
+    }
+    return sent
 
 
 @pytest.mark.parametrize("status", [400, 413])
-def test_a_validation_rejection_drops_only_the_rejected_event(receiver, status):
-    receiver.override = _reject_marked(status)
-    dropped_before = transport.buffer.dropped
+def test_a_refused_batch_is_held_whole_and_the_fallback_names_the_refusal(receiver, fallback, status):
+    receiver.override = lambda body: status
 
-    assert capture("healthy-0", context={}) is True
-    assert capture("reject-me", context={}) is True
-    assert capture("healthy-1", context={}) is True
-    assert capture("healthy-2", context={}) is True
+    for i in range(5):
+        assert capture(f"m-{i}", context={}) is True
+    assert stapel_alerts.flush(2) is False
 
-    _assert_healthy_delivered()
-    assert not ErrorEvent.objects.filter(message="reject-me").exists()
-    assert transport.buffer.dropped == dropped_before + 1
+    assert len(transport.buffer) == 5
+    assert transport.buffer.dropped == 0
+    assert transport.buffer.down_since is not None
+    assert fallback and f"refuses the batch (HTTP {status})" in fallback[-1], fallback
+    assert ErrorEvent.objects.count() == 0
+
+    receiver.override = None
+    assert _drain(receiver)
+    _assert_each_stored_once(5)
 
 
-def test_a_rejected_batch_is_bisected_in_one_attempt(receiver):
-    receiver.override = _reject_marked(400)
-    batch = [{"message": f"healthy-{i}", "level": "error"} for i in range(7)]
-    batch.insert(3, {"message": "reject-me", "level": "error"})
+def test_an_outage_that_starts_mid_attempt_loses_nothing(receiver, fallback):
+    """250 events = three chunks: the first is accepted, then 400 for ever."""
+    outage = {"on": True}
+    receiver.override = lambda body: 400 if outage["on"] and len(receiver.calls) > 1 else None
 
-    assert transport.deliver(batch, respect_backoff=False) is True
-    assert set(ErrorEvent.objects.values_list("message", flat=True)) == {f"healthy-{i}" for i in range(7)}
-    assert len(receiver.calls) <= 1 + 2 * math.ceil(math.log2(len(batch)))
+    assert transport.deliver(_batch(250), respect_backoff=False) is False
+    assert len(transport.buffer) == 150
+    assert transport.buffer.dropped == 0
+    assert fallback and "refuses the batch (HTTP 400)" in fallback[-1]
+    for _ in range(5):
+        assert transport.deliver([], respect_backoff=False) is False
+    assert len(transport.buffer) == 150
+
+    outage["on"] = False
+    assert _drain(receiver)
+    _assert_each_stored_once(250)
+
+
+@pytest.mark.parametrize("n, refused", [(2, 2), (3, 2), (4, 3), (5, 3), (64, 3)])
+def test_an_outage_that_ends_mid_attempt_loses_nothing(receiver, n, refused):
+    receiver.override = lambda body: 400 if len(receiver.calls) <= refused else None
+
+    transport.deliver(_batch(n), respect_backoff=False)
+    assert _drain(receiver)
+    _assert_each_stored_once(n)
+
+
+@pytest.mark.parametrize("n", [64, 1000])
+def test_one_misconfigured_replica_of_two_loses_nothing(receiver, n):
+    """Requests alternate between a replica that refuses everything and a
+    healthy one."""
+    receiver.override = lambda body: 400 if len(receiver.calls) % 2 == 0 else None
+    calls_before = len(receiver.calls)
+
+    transport.deliver(_batch(n), respect_backoff=False)
+    assert _drain(receiver, attempts=200)
+    _assert_each_stored_once(n)
+    # One request per chunk per attempt, never one per event.
+    assert len(receiver.calls) - calls_before <= 4 * ((n + 99) // 100)
+
+
+def test_a_refused_lone_event_holds_the_batch_until_eviction(receiver, settings):
+    """The known limit, as in 0.5.1: an event the receiver refuses for a
+    reason the reporter cannot repair holds the batch until BUFFER_MAX newer
+    events evict it."""
+    settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "BUFFER_MAX": 3}
+    receiver.override = lambda body: 400 if any(
+        e.get("message") == "unrepairable" for e in json.loads(body)["events"]
+    ) else None
+
+    assert transport.deliver([{"message": "unrepairable"}], respect_backoff=False) is False
+    assert transport.deliver(_batch(2), respect_backoff=False) is False
+    assert len(transport.buffer) == 3 and ErrorEvent.objects.count() == 0
+
+    # The fourth event evicts the oldest (BUFFER_MAX), counted as buffer_full.
+    assert transport.deliver([{"message": "m-2", "level": "error"}], respect_backoff=False) is True
+    assert sorted(ErrorEvent.objects.values_list("message", flat=True)) == ["m-0", "m-1", "m-2"]
+    assert transport.buffer.dropped == 1 and len(transport.buffer) == 0
 
 
 @pytest.mark.parametrize(
@@ -274,68 +356,12 @@ def test_other_failures_keep_the_buffer_and_the_backoff(receiver, failure):
     assert ErrorEvent.objects.count() == 0
 
 
-# ── a systemic 400 is an unavailable owner, not a bad event ─────────────
+def test_the_fallback_says_cannot_reach_when_nothing_answered(receiver, fallback):
+    receiver.override = lambda body: urllib.error.URLError("refused")
 
+    assert transport.deliver([{"message": "m-0"}], respect_backoff=False) is False
+    assert fallback and "cannot reach the alert store" in fallback[-1]
 
-def test_a_400_to_every_request_holds_everything_and_raises_the_fallback(receiver, settings):
-    """An owner that refuses every request (its ALLOWED_HOSTS lacks the name
-    the reporter uses, a proxy, a wrong scheme) is down, not picky: nothing
-    is dropped, flush() says so and the fallback channel is used."""
-    sent = []
-    settings.STAPEL_ALERTS = {
-        **settings.STAPEL_ALERTS,
-        "FALLBACK_AFTER_MINUTES": 0,
-        "NOTIFY": lambda subject, body: sent.append(subject) or True,
-    }
-    receiver.override = lambda body: 400
-
-    for i in range(5):
-        assert capture(f"m-{i}", context={}) is True
-    assert stapel_alerts.flush(2) is False
-
-    assert len(transport.buffer) == 5
-    assert transport.buffer.dropped == 0
-    assert transport.buffer.down_since is not None
-    assert sent and "cannot reach the alert store" in sent[0]
-    assert ErrorEvent.objects.count() == 0
-
-
-def test_a_systemic_400_costs_a_bounded_number_of_requests(receiver):
-    receiver.override = lambda body: 400
-    batch = [{"message": f"m-{i}", "level": "error"} for i in range(64)]
-
-    assert transport.deliver(batch, respect_backoff=False) is False
-    assert len(transport.buffer) == 64
-    assert len(receiver.calls) <= 4, receiver.calls
-
-
-def test_a_lone_bad_event_is_held_until_a_healthy_one_joins_it(receiver):
-    receiver.override = _reject_marked(400)
-    dropped_before = transport.buffer.dropped
-
-    assert capture("reject-me", context={}) is True
-    assert stapel_alerts.flush(2) is False
-    assert len(transport.buffer) == 1
-    assert transport.buffer.dropped == dropped_before
-
-    assert capture("healthy-0", context={}) is True
-    assert stapel_alerts.flush(2) is True
-    assert len(transport.buffer) == 0
-    assert transport.buffer.dropped == dropped_before + 1
-    assert list(ErrorEvent.objects.values_list("message", flat=True)) == ["healthy-0"]
-
-
-def test_two_bad_events_do_not_hide_a_healthy_newest_one(receiver):
-    receiver.override = _reject_marked(400)
-    batch = [
-        {"message": "reject-me", "level": "error"},
-        {"message": "reject-me", "level": "error"},
-        {"message": "healthy-0", "level": "error"},
-    ]
-
-    assert transport.deliver(batch, respect_backoff=False) is True
-    assert list(ErrorEvent.objects.values_list("message", flat=True)) == ["healthy-0"]
-    assert len(transport.buffer) == 0
 
 
 def test_a_huge_int_in_context_does_not_stall_the_buffer(receiver):

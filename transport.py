@@ -75,6 +75,8 @@ class _Buffer:
         self.failures = 0
         #: No attempt before this (``_delivery._clock`` time). 0 = any time.
         self.next_attempt_at: float = 0.0
+        #: The HTTP status of the last failed attempt; None = nothing answered.
+        self.last_status: int | None = None
 
     def push(self, payload: dict, maximum: int) -> int:
         """Append; return how many of the oldest were dropped to fit."""
@@ -118,6 +120,7 @@ class _Buffer:
             self.last_fallback = 0.0
             self.failures = 0
             self.next_attempt_at = 0.0
+            self.last_status = None
 
     def after_fork(self) -> None:
         """A forked child: a fresh lock, and none of the parent's backlog."""
@@ -221,91 +224,21 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
     return False
 
 
-#: ``_post``'s answer when the owner refused the CONTENT of the batch (400,
-#: 413): repeating it cannot succeed, so it is bisected, not held. Not 422:
-#: the receiver answers it when nothing could be stored, which is also what
-#: an owner with a broken database says, and that must stay loud (held,
-#: then the fallback), not be dropped.
-REJECTED = "rejected"
-_REJECTION_CODES = frozenset({400, 413})
-_REJECTION_WARNING_INTERVAL = 60.0
-_last_rejection_warning = 0.0
-_rejected_since_warning = 0
-
-
 def _send(batch: list[dict], chunk_size: int) -> list[dict]:
     """POST *batch* in chunks; return what is still undelivered, in order.
 
-    A chunk the owner refuses for its content is split in half and each half
-    sent again, down to single events. A refused single event is dropped
-    (``alerts_dropped_total{reason="rejected"}``) only when the owner
-    ACCEPTED something in the same attempt: an owner that refuses everything
-    (a missing ``ALLOWED_HOSTS`` entry, a proxy) answers 400 too, and is
-    unavailable, not picky. So, before anything is accepted, the third
-    refusal sends the newest event alone; refused as well, the whole batch is
-    held and the attempt is a failure (backoff, fallback): at most four
-    requests per attempt. A lone bad event is held the same way until a
-    healthy one joins it. Any other failure stops the attempt and holds the
-    rest.
+    The first failed chunk stops the attempt: it and everything after it are
+    held, whatever the failure. A refusal (400) is no proof of which event is
+    bad — an outage that starts or ends mid-attempt, or one misconfigured
+    replica, refuses healthy events too — so nothing is dropped on one.
     """
-    if not batch:
-        return []
-    pending = [batch[i:i + chunk_size] for i in range(0, len(batch), chunk_size)]
-    delivered: set[int] = set()
-    refused: list[dict] = []
-    refusals = 0
-    probe = batch[-1]
-    probed = False
-    while pending:
-        chunk = pending.pop(0)
-        outcome = _post(chunk)
-        if outcome is REJECTED:
-            refusals += 1
-            if len(chunk) == 1:
-                refused.append(chunk[0])
-                probed = probed or chunk[0] is probe
-            else:
-                middle = len(chunk) // 2
-                pending[0:0] = [chunk[:middle], chunk[middle:]]
-            if delivered or refusals < 3:
-                continue
-            if not probed:
-                probed = True
-                pending = [rest for rest in ([e for e in p if e is not probe] for p in pending) if rest]
-                pending.insert(0, [probe])
-                continue
-            break
-        if not outcome:
-            break
-        delivered.update(id(event) for event in chunk)
-    if not delivered:
-        return list(batch)
-    held = [event for event in batch if id(event) not in delivered and not _in(event, refused)]
-    _drop_rejected(sum(1 for event in batch if _in(event, refused)))
-    return held
-
-
-def _in(event: dict, events: list[dict]) -> bool:
-    return any(event is other for other in events)
-
-
-def _drop_rejected(count: int) -> None:
-    global _last_rejection_warning, _rejected_since_warning
-    from ._delivery import record_dropped
-
-    if count <= 0:
-        return
-    record_dropped("rejected", count)
-    _rejected_since_warning += count
-    now = time.monotonic()
-    if now - _last_rejection_warning >= _REJECTION_WARNING_INTERVAL:
-        logger.warning(
-            "alerts: the owner refused %d event(s) as invalid since the last "
-            "warning; dropped them and delivered the rest of their batch",
-            _rejected_since_warning,
-        )
-        _last_rejection_warning = now
-        _rejected_since_warning = 0
+    sent = 0
+    while sent < len(batch):
+        chunk = batch[sent:sent + chunk_size]
+        if not _post(chunk):
+            return batch[sent:]
+        sent += len(chunk)
+    return []
 
 
 def hold(payloads: list[dict]) -> None:
@@ -645,13 +578,11 @@ def wire_event(payload: dict) -> dict:
     return event
 
 
-def _post(batch: list[dict]):
+def _post(batch: list[dict]) -> bool:
     """POST the batch to the owner, once. Never raises, never sleeps.
 
-    True when stored, ``REJECTED`` when the owner refused its content (400,
-    413), False
-    for anything a later attempt could get through (a key, a rate limit, a
-    5xx, the network).
+    On a failure, records how the owner answered (``buffer.last_status``:
+    the HTTP status, or None when nothing answered) for the fallback digest.
     """
     from .conf import alerts_settings
 
@@ -663,6 +594,7 @@ def _post(batch: list[dict]):
         # which is what sends the payload to the buffer and then to Telegram.
         return False
 
+    buffer.last_status = None
     try:
         request = urllib.request.Request(
             url,
@@ -678,14 +610,13 @@ def _post(batch: list[dict]):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             if 200 <= response.status < 300:
                 return True
+            buffer.last_status = response.status
             logger.warning("alerts: owner answered %s", response.status)
     except urllib.error.HTTPError as exc:
-        if exc.code in _REJECTION_CODES:
-            return REJECTED
-        # A refused key or a rate limit is not the content's fault: the batch
-        # waits in the buffer on the backoff schedule and reaches the
-        # fallback, which makes the misconfiguration visible instead of a
-        # retry storm.
+        buffer.last_status = exc.code
+        # A refusal will not become right by being repeated: the batch waits
+        # in the buffer on the backoff schedule and reaches the fallback,
+        # which makes the misconfiguration visible instead of a retry storm.
         if 400 <= exc.code < 500:
             logger.warning("alerts: owner refused the report (%s)", exc.code)
         else:
@@ -725,6 +656,7 @@ def _mark_up() -> None:
     buffer.last_fallback = 0.0
     buffer.failures = 0
     buffer.next_attempt_at = 0.0
+    buffer.last_status = None
 
 
 def _mark_down() -> None:
@@ -756,9 +688,17 @@ def _maybe_fallback() -> None:
     if not items:
         return
     buffer.last_fallback = now
+    service = alerts_settings.SERVICE or "a service"
+    status = buffer.last_status
+    if status is None:
+        cause = "cannot reach the alert store"
+    elif status < 500:
+        # The store WAS reached: a broken ALLOWED_HOSTS, a key, a proxy.
+        cause = f"the alert store refuses the batch (HTTP {status})"
+    else:
+        cause = f"the alert store fails (HTTP {status})"
     subject = (
-        f"alerts: {alerts_settings.SERVICE or 'a service'} cannot reach the alert "
-        f"store ({len(items)} event(s) buffered"
+        f"alerts: {service}: {cause} ({len(items)} event(s) buffered"
         + (f", {buffer.dropped} dropped" if buffer.dropped else "")
         + ")"
     )

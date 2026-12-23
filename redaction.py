@@ -427,9 +427,10 @@ def _container_kind(value, cls) -> str | None:
 
 _VIEWS = (("keys", type({}.keys())), ("values", type({}.values())), ("items", type({}.items())))
 
-#: A name a repr assigns a value to: ``name=`` or a quoted ``'name':``.
+#: A name a repr assigns a value to: ``name=`` (dotted too: ``obj.password=``)
+#: or a quoted ``'name':``. Both at most 128 characters, so a scan is linear.
 _TEXT_NAME = re.compile(
-    r"""(?:(?<![\w.'"])(?P<name>[A-Za-z_][\w-]*)\s*=(?!=)|(?P<q>['"])(?P<qname>[^'"\\\n]{1,128})(?P=q)\s*:)\s*"""
+    r"""(?:(?<![\w.'"])(?P<name>[A-Za-z_][\w.-]{0,127})\s*=(?!=)|(?P<q>['"])(?P<qname>[^'"\\\n]{1,128})(?P=q)\s*:)\s*"""
 )
 _TEXT_INT = re.compile(r"-?\d+")
 

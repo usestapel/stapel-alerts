@@ -322,3 +322,27 @@ def test_owner_mode_holds_one_event_it_cannot_store_beside_stored_ones(settings,
     monkeypatch.setattr(services, "record", real)
     assert transport.deliver([], respect_backoff=False) is True
     assert sorted(stored_messages()) == ["after", "before", "flaky"]
+
+
+@pytest.mark.postgres
+def test_another_sources_key_behind_a_lagging_sequence_is_no_duplicate():
+    """The same id from another source is another key: with the ledger's
+    sequence behind its rows the insert fails on the primary key, and the
+    existence check must ask for THIS source's key, or a new event is
+    answered as a duplicate of another service's."""
+    from django.db import IntegrityError, connection
+
+    from stapel_alerts import services
+
+    event_id = uuid.uuid4()
+    services.record(message="from a", service="svc-a", event_id=event_id, source="svc-a")
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT setval(pg_get_serial_sequence('alerts_received_event', 'id'), "
+            "(SELECT MIN(id) FROM alerts_received_event), false)"
+        )
+    with pytest.raises(IntegrityError):
+        services.record(message="from b", service="svc-b", event_id=event_id, source="svc-b")
+    stored = services.record(message="from b", service="svc-b", event_id=event_id, source="svc-b")
+    assert stored is not services.DUPLICATE
+    assert sorted(stored_messages()) == ["from a", "from b"]

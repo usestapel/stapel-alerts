@@ -244,6 +244,31 @@ def _hold(payloads: list[dict], maximum: int) -> None:
     record_dropped("buffer_full", dropped)
 
 
+def json_safe(value):
+    """A JSON-encodable deep copy of *value*.
+
+    Objects json cannot encode become their ``repr``; a structure that still
+    cannot be encoded (a cycle, a non-string key that is not a scalar) is
+    kept as one ``repr`` string. Never raises.
+    """
+    try:
+        return json.loads(json.dumps(value, default=repr))
+    except Exception:
+        try:
+            return {"unserialisable": repr(value)[:4000]}
+        except Exception:
+            return {"unserialisable": "<unrepresentable>"}
+
+
+def _encode(batch: list[dict]) -> bytes:
+    try:
+        return json.dumps({"events": batch}).encode("utf-8")
+    except Exception:
+        # One event json cannot encode must not cost the others drained with
+        # it: sanitise per event and send them all.
+        return json.dumps({"events": [json_safe(event) for event in batch]}).encode("utf-8")
+
+
 def _post(batch: list[dict]) -> bool:
     """POST the batch to the owner, once. Never raises, never sleeps."""
     from .conf import alerts_settings
@@ -256,19 +281,18 @@ def _post(batch: list[dict]) -> bool:
         # which is what sends the payload to the buffer and then to Telegram.
         return False
 
-    body = json.dumps({"events": batch}).encode("utf-8")
-    timeout = float(alerts_settings.TIMEOUT_SECONDS)
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            SERVICE_KEY_HEADER: key,
-        },
-    )
     try:
+        request = urllib.request.Request(
+            url,
+            data=_encode(batch),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                SERVICE_KEY_HEADER: key,
+            },
+        )
+        timeout = float(alerts_settings.TIMEOUT_SECONDS)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             if 200 <= response.status < 300:
                 return True

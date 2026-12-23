@@ -158,6 +158,7 @@ def _capture(
     exc_info,
 ) -> bool:
     from .conf import alerts_settings
+    from .transport import json_safe
 
     if isinstance(exc_or_message, BaseException):
         trace = _trace_of(exc_or_message)
@@ -206,7 +207,9 @@ def _capture(
         "kind": kind,
         "environment": alerts_settings.ENVIRONMENT,
         "release": alerts_settings.RELEASE,
-        "context": context or {},
+        # A JSON-safe deep copy, taken now: the payload is delivered later,
+        # and a caller that keeps using its dict must not rewrite the alert.
+        "context": json_safe(context or {}),
         "request_path": request_path,
         "trace_id": trace_id,
         "user_id": str(user_id) if user_id else None,

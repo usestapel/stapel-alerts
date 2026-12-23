@@ -28,7 +28,7 @@ STAPEL_ALERTS = {
 
 | key | default | what it decides |
 |---|---|---|
-| `MODE` | `"auto"` | `owner` / `reporter`; `auto` = reporter iff `OWNER_URL` is set |
+| `MODE` | `"auto"` | `owner` / `reporter`; `auto` = reporter iff `OWNER_URL` is set. An owner whose env carries the fleet's `OWNER_URL` must say `"owner"` (boot error `stapel_alerts.E003`) |
 | `SERVICE` | `""` | this service's name in the tracker. Empty is a boot **error** |
 | `OWNER_URL` | `""` | where the owner lives; `/alerts/api/v1/report` is appended |
 | `SERVICE_KEY` | `""` | the per-service key, shown once at creation |
@@ -74,8 +74,25 @@ STAPEL_ALERTS = {
 | `FALLBACK` | `{}` | `{"TELEGRAM_BOT_TOKEN": ..., "TELEGRAM_CHAT_ID": ...}` |
 | `FALLBACK_AFTER_MINUTES` | `10` | how long the owner may be silent before the digest |
 | `BUFFER_MAX` | `500` | bounded buffer; oldest dropped, count kept |
-| `RETRY_BACKOFF` | `[1, 5, 30]` | seconds between attempts |
+| `RETRY_BACKOFF` | `[1, 5, 30]` | after the Nth consecutive failure, no attempt for step N (the last repeats); the worker only accumulates meanwhile. `[]` = no timer, held events go with the next one |
 | `TIMEOUT_SECONDS` | `3.0` | per HTTP attempt |
+
+### Delivery
+
+| key | default | what it decides |
+|---|---|---|
+| `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`) |
+| `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING |
+| `FLUSH_ON_EXIT_SECONDS` | `2.0` | at interpreter exit and on Celery's `worker_process_shutdown`: one last attempt, no backoff, at most this long |
+
+Lost on process death: whatever is still queued when a process dies without
+running its exit hooks (SIGKILL, OOM kill, `os._exit`), or when the exit flush
+runs out of its deadline.
+
+In owner mode the worker writes on its own database connection, so a test that
+asserts alert rows after `flush()` needs a transactional test
+(`django_db(transaction=True)`); a rolled-back test transaction cannot contain
+what another connection committed.
 
 ### Monitoring watchdog
 

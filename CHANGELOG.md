@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Delivery is in the background:** `capture()` enqueues and returns; one worker thread per process delivers (owner and reporter), backoff is worker state instead of a sleep in the caller (an unreachable owner stalled every capture ~36 s). Lost on process death: what is still queued when exit hooks do not run (SIGKILL, OOM, `os._exit`) or the exit flush (`FLUSH_ON_EXIT_SECONDS`) runs out. `DELIVERY="sync"` returns to the caller's thread; tests call `stapel_alerts.flush()`. New keys `DELIVERY`, `QUEUE_MAX`, `FLUSH_ON_EXIT_SECONDS`; metric `alerts_dropped_total{reason}`; events carry `occurred_at`.
+- **Boot error `stapel_alerts.E003`:** a process that serves the report endpoint but resolves as a reporter under `MODE="auto"` (an owner with the fleet's `OWNER_URL` in its env). The receiver logs once when it gets reports under its own `SERVICE` name.
+- **`CDN_EXEMPT_FIELDS`** on `Issue` and `ErrorEvent`: error text that quotes a CDN ref is no longer a `cdn_claims_audit` finding.
+- Contract regenerated under stapel-core 0.107.0.
+
 ## [0.4.1] — 2026-11-20
 
 Patch. No migration. Requires stapel-core 0.99.3.

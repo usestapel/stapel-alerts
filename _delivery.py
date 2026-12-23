@@ -83,7 +83,19 @@ class _State:
 
 
 _state: _State | None = None
-_state_lock = threading.Lock()
+#: pid -> the lock that creates or repairs this process's state. Keyed by
+#: pid so a child never waits on a lock a parent thread held at the fork,
+#: even when the at-fork hook did not run; ``setdefault`` hands every thread
+#: of one process the same lock.
+_state_locks: dict[int, threading.Lock] = {}
+
+
+def _state_lock() -> threading.Lock:
+    pid = os.getpid()
+    lock = _state_locks.get(pid)
+    if lock is None:
+        lock = _state_locks.setdefault(pid, threading.Lock())
+    return lock
 _atexit_registered = False
 
 
@@ -95,13 +107,15 @@ def _settings():
 
 def _get_state() -> _State:
     global _state
+    pid = os.getpid()
     state = _state
-    if state is not None and state.pid == os.getpid():
+    if state is not None and state.pid == pid:
         return state
-    if state is not None:
-        # A fork the at-fork hook did not see. Same repair, done late.
-        _after_fork_in_child()
-    with _state_lock:
+    with _state_lock():
+        if _state is not None and _state.pid != pid:
+            # A fork the at-fork hook did not see. Same repair, done late,
+            # once: every other thread waits here and then finds it done.
+            _after_fork_in_child()
         if _state is None:
             _state = _State(int(_settings().QUEUE_MAX))
         return _state
@@ -375,7 +389,7 @@ def stop(timeout: float = 1.0) -> None:
     thread = state.thread
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout)
-    with _state_lock:
+    with _state_lock():
         if _state is state:
             _state = None
 
@@ -405,9 +419,10 @@ def _after_fork_in_child() -> None:
     held at the moment of the fork stays held forever there. The parent's
     backlog stays the parent's: the child delivering it too would double it.
     """
-    global _state, _state_lock
-    _state_lock = threading.Lock()
+    global _state
     _state = None
+    for pid in [p for p in _state_locks if p != os.getpid()]:
+        _state_locks.pop(pid, None)
     from . import transport
     from ._capture import _limiter
 

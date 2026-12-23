@@ -28,7 +28,7 @@ STAPEL_ALERTS = {
 
 | key | default | what it decides |
 |---|---|---|
-| `MODE` | `"auto"` | `owner` / `reporter`; `auto` = reporter iff `OWNER_URL` is set. An owner whose env carries the fleet's `OWNER_URL` must say `"owner"` (boot warning `stapel_alerts.W004`; an error from the next minor) |
+| `MODE` | `"auto"` | `owner` / `reporter`; `auto` = reporter iff `OWNER_URL` is set. An owner whose env carries the fleet's `OWNER_URL` must say `"owner"` (boot error `stapel_alerts.E003`) |
 | `SERVICE` | `""` | this service's name in the tracker. Empty is a boot **error** |
 | `OWNER_URL` | `""` | where the owner lives; `/alerts/api/v1/report` is appended |
 | `SERVICE_KEY` | `""` | the per-service key, shown once at creation |
@@ -55,6 +55,7 @@ STAPEL_ALERTS = {
 | `RETENTION_DAYS` | `{debug:3, info:7, warning:30, error:90, fatal:180}` | what `alerts_sweep` drops |
 | `SIMILARITY_THRESHOLD` | `0.9` | the grouping threshold over normalised frames |
 | `SIMILARITY_CANDIDATES` | `25` | recent issues compared before opening a new one |
+| `INTAKE_LEDGER_DAYS` | `7` | how long the store remembers an `event_id` (`alerts_sweep` prunes older keys). A re-delivery later than this is stored again |
 
 ### Notifications
 
@@ -76,13 +77,14 @@ STAPEL_ALERTS = {
 | `BUFFER_MAX` | `500` | bounded buffer; oldest dropped, count kept |
 | `RETRY_BACKOFF` | `[1, 5, 30]` | after the Nth consecutive failure, no attempt for step N (the last repeats); the worker only accumulates meanwhile. `[]` = no timer, held events go with the next one |
 | `TIMEOUT_SECONDS` | `3.0` | per HTTP attempt |
+| `BATCH_MAX_BYTES` | `512000` | the largest `POST /report` body (beside the 100-event batch). A 413 halves it for the life of the process, down to 8192; a lone event bigger than the limit is sent as a cut copy (context, then trace and message), never dropped |
 
 ### Delivery
 
 | key | default | what it decides |
 |---|---|---|
 | `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`), and not the 0.4.1 behaviour: one attempt per capture, backoff as state (no sleeping retries), context copied, `occurred_at` added |
-| `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING |
+| `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING. The other reasons: `buffer_full` (oldest evicted from the outage buffer), `refused_invalid` (the receiver refused the event by id) |
 | `FLUSH_ON_EXIT_SECONDS` | `2.0` | at interpreter exit and on Celery's `worker_process_shutdown`: one last attempt, no backoff, at most this long |
 
 Lost on process death: whatever is still queued when a process dies without
@@ -126,6 +128,7 @@ the knob (`get_alerts_beat_schedule(seconds=...)`); silence is not.
 |---|---|---|
 | `stapel_alerts.E001` | error | `SERVICE` is empty — every alert reads as "unknown" |
 | `stapel_alerts.E002` | error | reporter mode with no `SERVICE_KEY` |
+| `stapel_alerts.E003` | error | the process mounts the report endpoint but resolves as a reporter under `MODE="auto"` (an inherited `OWNER_URL`); set `MODE="owner"` |
 | `stapel_alerts.W001` | warning | reporter mode with no fallback channel |
 | `stapel_alerts.W002` | warning | owner mode with an `OWNER_URL` that is ignored |
 | `stapel_alerts.W003` | warning | the watchdog is configured, this process runs beat, and nothing schedules it |

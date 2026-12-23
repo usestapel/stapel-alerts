@@ -1,5 +1,41 @@
 # Changelog
 
+## [Unreleased]
+
+Minor. One migration (a new table, `alerts_received_event`). New settings `INTAKE_LEDGER_DAYS`, `BATCH_MAX_BYTES`. Boot check `stapel_alerts.E003` replaces `W004`. The HTTP contract only gains optional fields and a 207. The stapel-core floor does not move.
+
+- **Idempotent intake.** `capture()` mints an `event_id` (uuid4) that rides the queue, the outage buffer and the wire (`POST /report`: optional). The store keeps one event per `(source, event_id)`: a second arrival is a no-op counted in the new `duplicates` field — no row, no counter, no regression, no notification. The source is the service the `X-Service-Key` authenticates (never the body's `service` claim), a staff session's replay uses the body's `service`, and an owner's in-process captures use its own `SERVICE`; two reporters can therefore not cancel each other's events. The key lives in its own ledger table, not on `alerts_error_event`, because the per-issue cap and retention delete event rows while a re-delivery can still arrive. Concurrent writers of one key serialise on its unique index (the second waits for the first's commit and is the duplicate). `alerts_sweep` prunes ledger keys older than `INTAKE_LEDGER_DAYS` (7). Events without an id are stored exactly as before.
+- **Fixed: concurrent stores into one issue lost counts.** Two events updating one issue at once overwrote each other's `count` (the issue row is now locked for the update), and two events opening the same new issue at once made one of them unstorable (the second now updates the first's row). Found by the PostgreSQL concurrency tests on 0.5.2: two workers posting one batch stored 199 of 200.
+- **The receiver names what it will not store.** When a batch is invalid and every invalid event carries an `event_id`, those are refused one by one and the rest stored: `207` with `refused_events: [{event_id, reason: "invalid", fields}]`. A store failure of an event with an id is listed in `retry_events` (`reason: "store_failed"`) instead of being counted and forgotten. Counts gain `duplicates` and `refused`. An invalid event without an id keeps the whole-batch 400, and a batch with nothing storable at all keeps the 422.
+- **The reporter drops exactly the refused events.** It reads the 2xx body: `refused_events` of the chunk are dropped, counted in `alerts_dropped_total{reason="refused_invalid"}` and the fallback digest's dropped figure, with one WARNING per minute; `retry_events` are kept and sent again. Nothing else is dropped: a request refused as a whole (any 4xx, 5xx, no answer) is held, and a receiver that names nothing (0.5.2) delivers the whole chunk.
+- **What can still be refused.** The receiver's repair makes every event a reporter produces itself storable: the remaining refusals are an `occurred_at` that is not a datetime (the repair does not invent a time), whatever a host's stricter `request_serializer_class` refuses, and a non-object entry in `events` (no id, so the whole batch, as before). A store failure is never a refusal.
+- **Redaction on the reporter.** `capture()` applies the store's key-name rule to its walked copy of the context before the event is queued, so a secret never leaves the process in clear; the store redacts again as a second layer, and the stored row is what it was. The reporter's pass does not cut (the copy's own bounds and `"<truncated>"` markers travel); the store's pass still does. The rule moved to `stapel_alerts.redaction` (`services` re-exports the old names).
+- **A request body is bounded by bytes.** `BATCH_MAX_BYTES` (512 000, under a stock nginx's 1 MiB) bounds every `POST /report` body beside the 100-event `MAX_BATCH`. A 413 halves the limit (remembered for the process, floor `transport.MIN_BATCH_BYTES` = 8192) and the same events go again in smaller requests, nothing dropped. An event too big to fit alone is sent as a cut copy (`transport.fit_event`: the trace cut to what the store keeps of it, the context walked again under a halving budget, then trace and message halved, head kept, `"<truncated>"`; `event_id` unchanged), never held for ever. Only a request at the floor that still gets a 413 is held, like any refusal.
+- **Changed: a non-text value in a text field is its type name.** The repair (`wire_event`) turned a dict `message` into `str(dict)`, so a `{"password": ...}` sent as a message was stored in clear. A str, number or bool is still its text; anything else is `"<dict>"`, `"<list>"`. Still a repair, never a 400: an older reporter is never refused for it.
+- **Changed: `stapel_alerts.E003` (error) replaces the 0.5.0 warning `W004`, as announced:** a process that mounts the report endpoint and resolves as a reporter under `MODE="auto"`. Fix: `STAPEL_ALERTS["MODE"] = "owner"` in that service.
+
+### Upgrade
+
+Owner first, then reporters.
+
+1. **The owner** (the process that mounts `stapel_alerts.urls`): `manage.py migrate`. 0002 creates one new, empty table with its unique and `received_at` indexes; it does not touch, rewrite or lock `alerts_error_event` or `alerts_issue`, so its cost does not grow with the store. Reversible: `migrate alerts 0001` drops the table (duplicate checking stops; nothing else changes). Before deploying, check `manage.py check`: an owner that relied on `MODE="auto"` with an `OWNER_URL` in its environment now fails E003 — set `MODE="owner"`. A `SILENCED_SYSTEM_CHECKS` entry for `W004` no longer silences anything.
+2. **Reporters**, in any order.
+
+A fleet with mixed versions:
+
+- **New owner, 0.5.2-or-older reporter:** behaves as today. Its events carry no id, so they are stored without the duplicate check (a batch re-sent after a lost answer can still be counted twice, as before), an invalid event still refuses its batch with a 400, and the answer is always a 202 (or the old 400/422): neither list can name an event without an id, so such a reporter never sees a 207.
+- **New reporter, 0.5.2-or-older owner:** the old receiver ignores `event_id` (no duplicate check, so a lost answer can still double), names nothing, so nothing is dropped and a refused batch is held whole, as 0.5.2 does. Reporter-side redaction and the byte bound with 413 halving work against any receiver.
+
+### Known limits
+
+- The duplicate check covers `INTAKE_LEDGER_DAYS`: an event re-delivered later than that (an owner unreachable for longer after a lost answer) is stored again.
+- The key is scoped per reporting service, not per instance: replicas of one service share a namespace (uuid4 ids do not collide in practice). A holder of a service's key can suppress only that service's events, and only ids it knows; a staff session can replay under any service name.
+- An event the store cannot write for a reason that does not pass (`retry_events` every time) is retried until `BUFFER_MAX` newer events evict it; it no longer holds the events around it.
+- A body limit learned from a 413 is kept for the life of the process and does not grow back.
+- A cut copy of an oversized event (halved trace or message) can group into a different issue than its uncut siblings.
+- Redaction reads key names only: a secret inside a value under an ordinary key (`{"note": "token=abc"}`), in `message`, `trace` or `request_path` is not redacted, on either side.
+- 0.5.2's two known limits are closed for 0.6 reporters: an unrepairable event no longer holds its batch (it is refused by id), and a batch is bounded and split by bytes.
+
 ## [0.5.2] — 2026-12-23
 
 Patch. No migration, no new setting.

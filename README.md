@@ -148,6 +148,13 @@ the envelope echoes the limit that was applied. A `PATCH` carrying only
 `muted_until` is a mute (`null` = no deadline); leaving `muted` by any route
 clears the deadline.
 
+`/report` is idempotent: every event carries the `event_id` it was given at
+capture, and the store keeps one event per (reporting service, `event_id`), so
+a batch re-sent after a lost answer is counted once. It answers 202, or 207
+with `refused_events` (never storable: the reporter drops exactly these) and
+`retry_events` (not stored now: sent again); a 4xx refuses the request whole
+and the reporter keeps the batch.
+
 Staff session for the tracker, service key for `/report`, and **not the other
 way round**: a reporter's key lives in every container in the fleet, so the
 blast radius of one leaking must not include everything the store has ever

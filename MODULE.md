@@ -108,9 +108,21 @@ hides a live bug behind one marked fixed, and that failure is silent.
   limiter by counting rows — the count is the fact, the events are the sample.
 - **`Service.authenticate` looks up by hash**, so the plaintext key never
   reaches a slow-query log. There is no code path that reads a key back.
-- **`services.record` is the only writer.** It does grouping, the regression
-  flip, the event cap, the Sentry forward and the post-commit hooks in one
-  transaction. Creating an `Issue` or an `ErrorEvent` directly skips all five.
+- **`services.record` is the only writer.** It does the duplicate check,
+  grouping, the regression flip, the event cap, the Sentry forward and the
+  post-commit hooks in one transaction. Creating an `Issue` or an
+  `ErrorEvent` directly skips all six.
+- **Intake is idempotent per `(source, event_id)`.** `capture()` mints the
+  id; `record(event_id=..., source=...)` claims it in `ReceivedEvent` (its
+  own table: the event cap and retention delete `ErrorEvent` rows while a
+  re-delivery can still arrive) before touching an issue, and returns
+  `services.DUPLICATE` for a key it holds. The source is who minted the id:
+  the service the key authenticates (`ReportView`), the owner's own
+  `SERVICE` (in-process), the body's `service` for a staff replay — never
+  the body's claim under a key. The issue row is locked for the update
+  (`select_for_update`), and a concurrent create of one fingerprint updates
+  the winner's row. Do not dedupe by reading first: the unique index is the
+  lock.
 - **`capture()` cannot raise, and is re-entrancy guarded.** Every caller is on
   a failure path.
 - **`capture()` never blocks on delivery (`_delivery`).** It appends to a
@@ -130,20 +142,26 @@ hides a live bug behind one marked fixed, and that failure is silent.
   `"<cycle>"`; an unknown object is its type name, never its `repr` (a repr
   can carry a secret no key points at); the copy is bounded
   (`JSON_SAFE_MAX_NODES` / `_STRING` / `_CHARS`, `"<truncated>"`).
-  Never flatten a container into one string — redaction (`services.redact`,
-  in the store) matches on key names, per segment of a stringified key
-  (`services.is_secret_key`). Redaction is the store's: a reporter
-  sends the copied context to the owner, which redacts it in `record()`;
-  the names are core's `REDACT_FIELDS` plus `services.ALERTS_REDACT_FIELDS`,
-  `-` and `_` alike. The event `capture()` queues already satisfies the
+  Never flatten a container into one string — redaction
+  (`redaction.redact`) matches on key names, per segment of a stringified
+  key (`redaction.is_secret_key`; see "What is redacted" below). It runs
+  twice: in `capture()` on the walked copy before it is queued
+  (`bounded=False`: redact only, the copy's markers travel), so a secret
+  never leaves the process in clear, and again in `record()`, which also
+  cuts. The event `capture()` queues already satisfies the
   receiver's `ReportEventSerializer` (`transport.wire_event`: no NUL, lone
   surrogate or non-finite number, non-blank vocabularies, a uuid or no
-  `user_id`), because the receiver refuses a batch as a whole. A batch it
-  still refuses is held whole (backoff, fallback naming the HTTP status);
-  never drop on a refusal — it does not say which event is bad, and an
-  outage or a misconfigured replica refuses healthy events too. The
-  receiver parses `NaN` and repairs each event with `wire_event` before
-  validating, so an older reporter's held batch is accepted. The retry schedule is
+  `user_id`/`event_id`, a non-text value in a text field as its type
+  name). A request the receiver refuses as a whole (any 4xx, 5xx, no
+  answer) is held whole (backoff, fallback naming the HTTP status); never
+  drop on such a refusal — it does not say which event is bad, and an
+  outage or a misconfigured replica refuses healthy events too. Drop only
+  what a 2xx names in `refused_events` (and only ids in the chunk it
+  answers); keep what it names in `retry_events`. The receiver parses
+  `NaN` and repairs each event with `wire_event` before validating, so an
+  older reporter's held batch is accepted. A body is bounded by
+  `BATCH_MAX_BYTES`; a 413 halves the limit and re-sends, a lone
+  oversized event goes as a `fit_event` copy. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked
@@ -156,7 +174,7 @@ hides a live bug behind one marked fixed, and that failure is silent.
 - **Ownership is read from what the process serves, not from URLs.**
   `checks.serves_report_endpoint()` walks `ROOT_URLCONF` for `ReportView`;
   a process that serves it and resolves as a reporter under `MODE="auto"` is
-  boot warning `W004` (an error from the next minor); the fix is one line,
+  boot error `E003`; the fix is one line,
   `STAPEL_ALERTS["MODE"] = "owner"` in that service. The receiver also logs once when events arrive claiming
   its own `SERVICE`. Do not "detect" self-posting by comparing `OWNER_URL`
   with the host's own address.
@@ -178,6 +196,37 @@ hides a live bug behind one marked fixed, and that failure is silent.
   is the universe; a finding's absence is evidence of recovery only if the
   question was put. Closing a check that was removed from the config would
   write a lie into the tracker that the tracker then repeats forever.
+
+## What is redacted
+
+`redaction.redact` replaces a value with `"***"` when its KEY names a
+secret, in the reporter (before queueing) and in the store (before writing).
+
+- **Names:** core's `STAPEL_OBSERVABILITY["REDACT_FIELDS"]` (read at call
+  time; by default `access_token`, `api_key`, `apikey`, `authorization`,
+  `client_secret`, `cookie`, `otp`, `passwd`, `password`, `private_key`,
+  `refresh_token`, `secret`, `session`, `token`) plus
+  `redaction.ALERTS_REDACT_FIELDS` (`set-cookie`, `x-api-key`, `api-key`,
+  `secret_key`, `proxy-authorization`, `x-auth-token`, `x-csrftoken`,
+  `csrftoken`, `sessionid`, `session_id`, `accesstoken`, `new_password`,
+  `password1`, `password2`). The reporter uses ITS core settings, the store
+  its own.
+- **Matching:** exact, ignoring case, `-` equal to `_`, a camelCase boundary
+  read as `_` (`X-Api-Key`, `x_api_key`, `xApiKey`, `secretKey` match;
+  `xapikey` does not); applied to the whole key and to each segment of it,
+  segments split on anything but letters, digits, `_` and `-`
+  (`('user', 'password')`, `Cls.TOKEN`, `user.password`); a segment with
+  Django's `HTTP_` prefix also matches without it (`HTTP_AUTHORIZATION`).
+  `password_hint`, `token_count`, `passwords` do not match.
+- **Where:** every mapping at any depth (dicts, `Mapping`s, dataclasses,
+  namedtuples and models walked by `json_safe` into dicts), and the second
+  item of a two-item list whose first item is a secret name
+  (`request.META.items()`).
+- **NOT redacted:** values are never read. A secret inside a value under an
+  ordinary key (`{"note": "Bearer abc"}`, a URL with a token in its query),
+  in `message`, `trace`, `request_path` or `release` travels and is stored
+  as it is. An object that is not walked becomes its type name, never its
+  repr, so it carries nothing either way.
 
 ## For tests
 

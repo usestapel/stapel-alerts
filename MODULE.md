@@ -151,6 +151,15 @@ hides a live bug behind one marked fixed, and that failure is silent.
   question was put. Closing a check that was removed from the config would
   write a lie into the tracker that the tracker then repeats forever.
 
+## For tests
+
+- Consumer tests asserting alert rows need `stapel_alerts.flush()` and
+  `django_db(transaction=True)`: delivery runs on a background thread with
+  its own database connection, which a rolled-back test transaction cannot
+  contain.
+- `flush()` returns False on timeout or a failed delivery; assert on it.
+  `DELIVERY="sync"` is not a test seam.
+
 ## What this module deliberately does NOT do
 
 - **It does not report over the bus.** The bus is the thing whose failures it

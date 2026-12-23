@@ -6,6 +6,11 @@
 - **Boot warning `stapel_alerts.W004`:** a process that serves the report endpoint but resolves as a reporter under `MODE="auto"` (an owner with the fleet's `OWNER_URL` in its env); fix: set `MODE="owner"` explicitly. Becomes an error in the next minor. The receiver logs once when it gets reports under its own `SERVICE` name. Known limits: a per-request URLconf is not seen by the check; a self-post that is refused at the connection never reaches the receiver, so only the check speaks — and only the background worker waits on it, never a caller.
 - **`CDN_EXEMPT_FIELDS`** on `Issue` and `ErrorEvent`: error text that quotes a CDN ref is no longer a `cdn_claims_audit` finding.
 - Contract regenerated under stapel-core 0.107.0.
+- Known: a batch re-delivered after a timeout can be stored twice — as before; closed in the next version.
+
+### For tests
+
+- Consumer tests asserting alert rows need `stapel_alerts.flush()` and `django_db(transaction=True)`: delivery runs on a background thread with its own database connection.
 
 ## [0.4.1] — 2026-11-20
 

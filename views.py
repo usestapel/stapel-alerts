@@ -19,6 +19,7 @@ one leaking must not include everything the store has ever recorded.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 
@@ -47,6 +48,7 @@ from .models import ErrorEvent, Issue, IssueStatus, Service
 from .serializers import (
     MAX_BATCH,
     REASON_INVALID,
+    REASON_REJECTED,
     REASON_STORE_FAILED,
     SETTABLE_STATUSES,
     ErrorEventSerializer,
@@ -302,6 +304,19 @@ def _repaired(event):
     return wire_event({**event, "context": json_safe(event.get("context") or {})})
 
 
+#: The outcomes part of ``POST /report``'s description; the view's docstring
+#: (authentication) comes first.
+_REPORT_OUTCOMES = (
+    "202: every event was stored, grouped, ignored or found to be a duplicate. "
+    "207: the same body, and some events carry an addressed outcome: "
+    "`refused_events` (reason `invalid`: the event fails the library's own "
+    "validation, which no host setting changes; drop exactly these) and "
+    "`retry_events` (reason `store_failed`: not stored now; reason `rejected`: "
+    "this receiver's host serializer does not accept it; send both again). "
+    "A 4xx refuses the request as a whole and addresses no event."
+)
+
+
 class ReportView(_AlertsView):
     """``POST /alerts/api/v1/report`` — a batch of events from a reporter.
 
@@ -312,6 +327,10 @@ class ReportView(_AlertsView):
 
     A staff session is also accepted, which is what makes the endpoint
     testable and lets an operator replay an event by hand.
+
+    Never inside ``ATOMIC_REQUESTS``: each event is stored in a transaction
+    of its own (``services.record``), so a batch never holds the locks of
+    several issues at once and one event's failure is not the batch's.
     """
 
     permission_classes = [AllowAny]
@@ -319,14 +338,19 @@ class ReportView(_AlertsView):
     parser_classes = [_ReportParser, FormParser, MultiPartParser]
     request_serializer_class = ReportSerializer
 
+    @classmethod
+    def as_view(cls, **initkwargs):
+        from django.db import connections, transaction
+
+        view = super().as_view(**initkwargs)
+        for alias in connections:
+            view = transaction.non_atomic_requests(using=alias)(view)
+        return view
+
     @extend_schema(
         request=ReportSerializer,
         responses={202: ReportResultSerializer, 207: ReportResultSerializer},
-        description="202: every event was stored, grouped, ignored or found to be a "
-        "duplicate. 207: the same body, and some events carry an addressed outcome — "
-        "`refused_events` (will never be stored; drop exactly these) and "
-        "`retry_events` (not stored now; send again). A 4xx refuses the request as a "
-        "whole and addresses no event.",
+        description=inspect.cleandoc(__doc__) + "\n\n" + _REPORT_OUTCOMES,
     )
     def post(self, request):
         service = self._authenticate(request)
@@ -344,14 +368,15 @@ class ReportView(_AlertsView):
         repaired = [_repaired(event) for event in events]
         serializer = serializer_class(data={"events": repaired})
         refused_events = []
+        retry_events = []
         if serializer.is_valid():
             valid = serializer.validated_data["events"]
         else:
-            # Refused one by one only when every refused event can be named:
-            # an event without an id (a 0.5.2-or-older reporter) keeps the
-            # whole-batch 400 it always had.
-            valid, refused_events = _validate_each(serializer_class, repaired)
-            if refused_events is None:
+            # Named one by one only when every event that fails can be named:
+            # an event without an id (a 0.5.2-or-older reporter), or a batch
+            # whose every event passes alone, keeps the whole-batch 400.
+            valid, refused_events, retry_events = _validate_each(serializer_class, repaired)
+            if refused_events is None or not (refused_events or retry_events):
                 return StapelErrorResponse(
                     400, ERR_400_INVALID_REPORT, {"detail": serializer.errors}
                 )
@@ -360,7 +385,6 @@ class ReportView(_AlertsView):
         ignored = 0
         unstorable = 0
         duplicates = 0
-        retry_events = []
         for item in valid:
             payload = dict(item)
             # The key names the service. A reporter that claims to be another
@@ -447,23 +471,46 @@ class ReportView(_AlertsView):
 
 
 def _validate_each(serializer_class, events):
-    """``(valid, refused)`` validating *events* one at a time.
+    """``(valid, refused, rejected)``, validating *events* one at a time.
 
-    ``refused`` lists ``{event_id, reason, fields}`` for each invalid event;
-    it is None when an invalid event has no id to name it by (then the batch
-    is refused whole, as before).
+    Two checks, and which one fails decides what the reporter may do:
+
+    * the library's own ``ReportSerializer``, which reads nothing a host
+      configures (its ``occurred_at`` is ISO 8601 by library code). Failing
+      it is a verdict on the event: ``refused`` (reason ``invalid``), which a
+      reporter drops.
+    * the host's ``serializer_class``, when it is another one. Failing only
+      that is how THIS receiver is configured — another replica, or this one
+      after a fix, takes it: ``rejected`` (reason ``rejected``), which a
+      reporter keeps and sends again.
+
+    ``refused`` and ``rejected`` are None when an event that fails has no id
+    to name it by (then the batch is refused whole, as before).
     """
-    valid, refused = [], []
+    valid, refused, rejected = [], [], []
     for event in events:
+        event_id = event.get("event_id") if isinstance(event, dict) else None
+        own = ReportSerializer(data={"events": [event]})
+        if not own.is_valid():
+            if not event_id:
+                return valid, None, None
+            refused.append(_named(event_id, REASON_INVALID, own.errors))
+            continue
+        if serializer_class is ReportSerializer:
+            valid.extend(own.validated_data["events"])
+            continue
         single = serializer_class(data={"events": [event]})
         if single.is_valid():
             valid.extend(single.validated_data["events"])
             continue
-        event_id = event.get("event_id") if isinstance(event, dict) else None
         if not event_id:
-            return valid, None
-        refused.append({"event_id": str(event_id), "reason": REASON_INVALID, "fields": _fields_of(single.errors)})
-    return valid, refused
+            return valid, None, None
+        rejected.append(_named(event_id, REASON_REJECTED, single.errors))
+    return valid, refused, rejected
+
+
+def _named(event_id, reason: str, errors) -> dict:
+    return {"event_id": str(event_id), "reason": reason, "fields": _fields_of(errors)}
 
 
 def _fields_of(errors) -> list[str]:

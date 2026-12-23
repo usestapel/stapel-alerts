@@ -238,7 +238,7 @@
     "/alerts/api/v1/report": {
       "post": {
         "operationId": "alerts_api_v1_report_create",
-        "description": "202: every event was stored, grouped, ignored or found to be a duplicate. 207: the same body, and some events carry an addressed outcome — `refused_events` (will never be stored; drop exactly these) and `retry_events` (not stored now; send again). A 4xx refuses the request as a whole and addresses no event.\n\n**Permissions:** `AllowAny`",
+        "description": "``POST /alerts/api/v1/report`` — a batch of events from a reporter.\n\n``AllowAny`` at the DRF layer and authenticated HERE, by service key,\nbecause a reporter has no session and no JWT: it is a process, not a\nperson. The key is looked up by hash (``Service.authenticate``), so the\nplaintext never reaches a query log.\n\nA staff session is also accepted, which is what makes the endpoint\ntestable and lets an operator replay an event by hand.\n\nNever inside ``ATOMIC_REQUESTS``: each event is stored in a transaction\nof its own (``services.record``), so a batch never holds the locks of\nseveral issues at once and one event's failure is not the batch's.\n\n202: every event was stored, grouped, ignored or found to be a duplicate. 207: the same body, and some events carry an addressed outcome: `refused_events` (reason `invalid`: the event fails the library's own validation, which no host setting changes; drop exactly these) and `retry_events` (reason `store_failed`: not stored now; reason `rejected`: this receiver's host serializer does not accept it; send both again). A 4xx refuses the request as a whole and addresses no event.\n\n**Permissions:** `AllowAny`",
         "tags": [
           "alerts"
         ],
@@ -778,10 +778,11 @@
       "ReasonEnum": {
         "enum": [
           "invalid",
-          "store_failed"
+          "store_failed",
+          "rejected"
         ],
         "type": "string",
-        "description": "* `invalid` - invalid\n* `store_failed` - store_failed"
+        "description": "* `invalid` - invalid\n* `store_failed` - store_failed\n* `rejected` - rejected"
       },
       "RefusedEvent": {
         "type": "object",
@@ -924,7 +925,7 @@
             "items": {
               "$ref": "#/components/schemas/RefusedEvent"
             },
-            "description": "Events not stored now (reason store_failed), by event_id. Keep and send them again; the duplicate check makes that safe."
+            "description": "Events not stored now, by event_id: reason store_failed (the store could not write it) or rejected (this receiver's host serializer does not accept it). Keep and send them again; the duplicate check makes that safe."
           }
         },
         "required": [

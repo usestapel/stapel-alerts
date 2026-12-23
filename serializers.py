@@ -19,10 +19,50 @@ SETTABLE_STATUSES = (IssueStatus.NEW, IssueStatus.FIXED, IssueStatus.MUTED)
 MAX_BATCH = 100
 
 #: Why ``POST /report`` names an event in its answer.
-#: ``invalid`` — refused for good: the event fails validation even after the
-#: receiver's repair. ``store_failed`` — not stored now; send it again.
+#: ``invalid`` (``refused_events``) — refused for good: the event fails the
+#: library's own ``ReportEventSerializer`` even after the receiver's repair,
+#: a check no host setting or serializer changes. ``store_failed``
+#: (``retry_events``) — not stored now; send it again. ``rejected``
+#: (``retry_events``) — this receiver's host ``request_serializer_class``
+#: does not accept it: a statement about the receiver's configuration, so
+#: the reporter keeps it and sends it again.
 REASON_INVALID = "invalid"
 REASON_STORE_FAILED = "store_failed"
+REASON_REJECTED = "rejected"
+
+
+class WireDateTimeField(serializers.DateTimeField):
+    """An ISO 8601 date-time read by library code alone.
+
+    Not DRF's ``DATETIME_INPUT_FORMATS`` and not the host's ``TIME_ZONE``: a
+    reporter's ``occurred_at`` is valid or invalid by itself, never because
+    of how the owner's project is configured. A value without an offset is
+    UTC (that is what a reporter sends); with ``USE_TZ = False`` the value
+    is returned naive, in the default time zone.
+    """
+
+    def to_internal_value(self, value):
+        import datetime
+
+        from django.conf import settings
+        from django.utils import timezone
+        from django.utils.dateparse import parse_datetime
+
+        parsed = None
+        if isinstance(value, datetime.datetime):
+            parsed = value
+        elif isinstance(value, str):
+            try:
+                parsed = parse_datetime(value.strip())
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            self.fail("invalid", format="ISO 8601")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        if not settings.USE_TZ:
+            return timezone.make_naive(parsed, timezone.get_default_timezone())
+        return parsed
 
 
 class IssueSerializer(serializers.ModelSerializer):
@@ -156,7 +196,7 @@ class ReportEventSerializer(serializers.Serializer):
     trace_id = serializers.CharField(required=False, allow_blank=True, default="")
     user_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     occurrences = serializers.IntegerField(required=False, min_value=1, default=1)
-    occurred_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    occurred_at = WireDateTimeField(required=False, allow_null=True, default=None)
     exc_class = serializers.CharField(required=False, allow_blank=True, default="")
     event_id = serializers.UUIDField(
         required=False,
@@ -176,7 +216,7 @@ class RefusedEventSerializer(serializers.Serializer):
     """One event the receiver names in its answer."""
 
     event_id = serializers.UUIDField()
-    reason = serializers.ChoiceField(choices=[REASON_INVALID, REASON_STORE_FAILED])
+    reason = serializers.ChoiceField(choices=[REASON_INVALID, REASON_STORE_FAILED, REASON_REJECTED])
     fields = serializers.ListField(
         child=serializers.CharField(),
         required=False,
@@ -205,8 +245,10 @@ class ReportResultSerializer(serializers.Serializer):
     )
     retry_events = RefusedEventSerializer(
         many=True,
-        help_text="Events not stored now (reason store_failed), by event_id. Keep "
-        "and send them again; the duplicate check makes that safe.",
+        help_text="Events not stored now, by event_id: reason store_failed (the "
+        "store could not write it) or rejected (this receiver's host serializer "
+        "does not accept it). Keep and send them again; the duplicate check makes "
+        "that safe.",
     )
 
 
@@ -225,4 +267,6 @@ __all__ = [
     "RefusedEventSerializer",
     "REASON_INVALID",
     "REASON_STORE_FAILED",
+    "REASON_REJECTED",
+    "WireDateTimeField",
 ]

@@ -21,6 +21,7 @@ the outage worse.
 from __future__ import annotations
 
 import logging
+import re
 
 from django.db import transaction
 from django.utils import timezone
@@ -55,9 +56,11 @@ def redact(context: dict | None) -> dict:
 
     The key list is core's (``STAPEL_OBSERVABILITY["REDACT_FIELDS"]``), read
     at call time — a host that adds its own secret field name gets it honoured
-    here without this module knowing the name. Nested dicts are walked; lists
-    of dicts are walked one level, which is where request/response bodies put
-    the things worth redacting.
+    here without this module knowing the name. Every mapping is walked (any
+    ``collections.abc.Mapping``, keys made plain strings as in
+    ``transport.json_safe``), lists and tuples too, to a depth of four; a
+    two-item list whose first item is a secret key name (``request.META.items()``)
+    has its second item redacted. Matching is ``is_secret_key``.
     """
     if not context:
         return {}
@@ -69,24 +72,57 @@ def redact(context: dict | None) -> dict:
         )
     except Exception:  # pragma: no cover - a library must not need the setting
         secret = frozenset()
+    from collections.abc import Mapping
+
+    from .transport import _key
 
     def _walk(value, depth=0):
         if depth > 4:
             return "<deep>"
-        if isinstance(value, dict):
-            return {
-                k: ("***" if str(k).lower() in secret else _walk(v, depth + 1))
-                for k, v in value.items()
-            }
+        if isinstance(value, Mapping):
+            out = {}
+            for k, v in list(value.items()):
+                name = _key(k)
+                out[name] = "***" if is_secret_key(name, secret) else _walk(v, depth + 1)
+            return out
         if isinstance(value, (list, tuple)):
+            if len(value) == 2 and isinstance(value[0], str) and is_secret_key(value[0], secret):
+                return [_walk(value[0], depth + 1), "***"]
             return [_walk(v, depth + 1) for v in value[:50]]
         if isinstance(value, str):
-            return value[:MAX_CONTEXT_VALUE]
+            return str.__str__(value)[:MAX_CONTEXT_VALUE]
         if isinstance(value, (int, float, bool)) or value is None:
             return value
-        return str(value)[:MAX_CONTEXT_VALUE]
+        return f"<{type(value).__name__}>"
 
     return _walk(context)
+
+
+#: Separators between the segments of a stringified composite key
+#: (``"('user', 'password')"``, ``"Cls.TOKEN"``, ``"user.password"``).
+#: ``_`` and ``-`` are part of a name: ``access_token`` is one segment.
+_KEY_SEGMENT_SEPARATOR = re.compile(r"[^a-z0-9_-]+")
+#: Django's ``request.META`` spelling of a header (``HTTP_AUTHORIZATION``).
+_META_HEADER_PREFIX = "http_"
+
+
+def is_secret_key(name: str, secret: frozenset) -> bool:
+    """Whether a context key names a secret.
+
+    Exact, case-insensitive match against *secret* (core's rule), applied to
+    the whole key and to each segment of it, where segments are split on any
+    character other than a letter, digit, ``_`` or ``-``; a segment with
+    Django's ``HTTP_`` header prefix also matches without it. ``password_hint``
+    and ``passwords`` do not match ``password``.
+    """
+    lowered = str(name).lower()
+    candidates = [lowered, *(s for s in _KEY_SEGMENT_SEPARATOR.split(lowered) if s)]
+    for candidate in candidates:
+        if candidate in secret:
+            return True
+        if candidate.startswith(_META_HEADER_PREFIX) and candidate[len(_META_HEADER_PREFIX):] in secret:
+            return True
+    return False
 
 
 def _candidates(service: str, exc_class: str, limit: int):
@@ -496,6 +532,7 @@ __all__ = [
     "record",
     "find_issue",
     "redact",
+    "is_secret_key",
     "mark_fixed",
     "set_status",
     "erase_subject",

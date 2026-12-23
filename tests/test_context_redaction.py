@@ -2,7 +2,7 @@
 works by key name.
 
 The contract: ``capture()`` takes a JSON-safe deep copy of the caller's
-context (keys made strings, cycles cut, leaf objects as ``repr``); the
+context (keys made strings, cycles cut, unknown objects as their type name); the
 redaction (``services.redact``, core's ``REDACT_FIELDS``) is applied by the
 STORE, in ``services.record`` — in process for an owner, at the receiving
 end of ``POST /report`` for a reporter. A reporter's wire therefore carries

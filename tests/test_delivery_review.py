@@ -56,7 +56,8 @@ def test_a_context_mutated_after_capture_is_stored_as_it_was(settings, monkeypat
     assert posted[0]["context"] == {"order": {"id": 7, "lines": [1, 2]}, "state": "charging"}
 
 
-def test_a_context_that_is_not_json_is_kept_readable(settings, monkeypatch):
+def test_an_unknown_object_in_the_context_travels_as_its_type_name(settings, monkeypatch):
+    """Not its repr: a repr can carry a secret no key name points at."""
     _reporter(settings)
     posted = []
     monkeypatch.setattr(transport, "_post", lambda batch: posted.extend(batch) or True)
@@ -67,7 +68,7 @@ def test_a_context_that_is_not_json_is_kept_readable(settings, monkeypatch):
 
     assert capture("odd context", context={"thing": _Opaque(), "n": 1}) is True
     assert stapel_alerts.flush(2) is True
-    assert posted[0]["context"] == {"thing": "<Opaque 42>", "n": 1}
+    assert posted[0]["context"] == {"thing": "<_Opaque>", "n": 1}
 
 
 # ── One bad event does not take the buffer with it ──────────────────────
@@ -95,13 +96,14 @@ def test_an_unserialisable_event_does_not_lose_the_rest(settings, monkeypatch):
         return _Response()
 
     monkeypatch.setattr(transport.urllib.request, "urlopen", _urlopen)
-    bad = {"message": "bad", "context": {"lock": threading.Lock()}}
+    bad = {"message": "bad", "trace": "t" * 50_000, "context": {"lock": threading.Lock()}}
 
     assert transport.deliver([*_events(2), bad], respect_backoff=False) is True
 
     sent = [event["message"] for body in bodies for event in body["events"]]
     assert sent == ["e-0", "e-1", "bad"]
     assert isinstance(bodies[0]["events"][2]["context"]["lock"], str)
+    assert bodies[0]["events"][2]["trace"] == "t" * 50_000
     assert len(transport.buffer) == 0
 
 

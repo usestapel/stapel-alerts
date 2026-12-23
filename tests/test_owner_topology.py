@@ -13,7 +13,7 @@ import pytest
 
 from stapel_alerts import transport
 from stapel_alerts.checks import (
-    W_OWNER_RESOLVES_AS_REPORTER,
+    E_OWNER_RESOLVES_AS_REPORTER,
     W_OWNER_URL_IN_OWNER_MODE,
     check_alerts_configuration,
     serves_report_endpoint,
@@ -38,15 +38,18 @@ def test_the_fact_an_owner_with_owner_url_resolves_as_a_reporter(settings):
     assert transport.resolve_mode() == "reporter"
 
 
-def test_an_owner_that_resolves_as_a_reporter_is_warned(settings):
+def test_an_owner_that_resolves_as_a_reporter_is_a_boot_error(settings):
+    from django.core.checks import ERROR
+
     settings.STAPEL_ALERTS = OWNER_IN_A_SHARED_ENV
-    assert W_OWNER_RESOLVES_AS_REPORTER in _ids(check_alerts_configuration(None))
+    found = [i for i in check_alerts_configuration(None) if i.id == E_OWNER_RESOLVES_AS_REPORTER]
+    assert found and found[0].level == ERROR
 
 
 def test_saying_owner_explicitly_clears_it(settings):
     settings.STAPEL_ALERTS = {**OWNER_IN_A_SHARED_ENV, "MODE": "owner"}
     ids = _ids(check_alerts_configuration(None))
-    assert W_OWNER_RESOLVES_AS_REPORTER not in ids
+    assert E_OWNER_RESOLVES_AS_REPORTER not in ids
     assert W_OWNER_URL_IN_OWNER_MODE in ids
 
 
@@ -60,7 +63,7 @@ def test_a_reporter_that_does_not_serve_the_store_is_not_flagged(settings):
 def test_a_forced_reporter_is_its_operators_word(settings):
     """MODE="reporter" with the receiver mounted is a stated choice."""
     settings.STAPEL_ALERTS = {**OWNER_IN_A_SHARED_ENV, "MODE": "reporter"}
-    assert W_OWNER_RESOLVES_AS_REPORTER not in _ids(check_alerts_configuration(None))
+    assert E_OWNER_RESOLVES_AS_REPORTER not in _ids(check_alerts_configuration(None))
 
 
 def test_a_subclassed_receiver_still_counts_as_serving(settings):

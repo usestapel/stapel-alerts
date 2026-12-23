@@ -1319,7 +1319,8 @@ def wire_event(payload: dict) -> dict:
     without the duplicate check, as before). ``occurrences``: an int in
     ``[1, services.MAX_OCCURRENCES]``. ``context`` is the
     caller's: ``capture()`` hands it over already walked by ``json_safe``
-    (finite numbers, clean text, bounded).
+    (finite numbers, clean text, bounded); a context handed over raw has its
+    keys and strings cleaned too.
     """
     import uuid
 
@@ -1331,6 +1332,8 @@ def wire_event(payload: dict) -> dict:
         value = _as_text(event.get(name) or "")
         event[name] = value if value.strip() else default
     _bound_text(event)
+    if isinstance(event.get("context"), (dict, list)):
+        event["context"] = _clean_tree(event["context"])
     for name in ("user_id", "event_id"):
         value = event.get(name)
         if value is not None:
@@ -1344,6 +1347,18 @@ def wire_event(payload: dict) -> dict:
 
     event["occurrences"] = clamp_occurrences(event.get("occurrences", 1) or 1)
     return event
+
+
+def _clean_tree(value):
+    """*value* with ``clean_text`` applied to every key and string of its
+    dicts and lists, at any depth; anything else as it is."""
+    if isinstance(value, dict):
+        return {clean_text(k) if isinstance(k, str) else k: _clean_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean_tree(v) for v in value]
+    if isinstance(value, str):
+        return clean_text(value)
+    return value
 
 
 def _bound_text(event: dict) -> None:

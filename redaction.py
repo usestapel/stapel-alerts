@@ -109,14 +109,16 @@ def redact(context, *, bounded: bool = True) -> dict:
     reporter's form, over a copy ``json_safe`` already bounded) only
     redacts, so the copy's visible ``"<truncated>"`` markers travel.
     Idempotent, and the bounded form of the unbounded one is the bounded form
-    of the input: the reporter and the store can both apply it.
+    of the input: the reporter and the store can both apply it. NULs and lone
+    surrogates in keys and strings are replaced with U+FFFD
+    (``transport.clean_text``), one character for one.
     """
     if not context:
         return {}
     secret = secret_names()
     from collections.abc import Mapping
 
-    from .transport import _key
+    from .transport import _key, clean_text
 
     def _walk(value, depth=0):
         if bounded and depth > MAX_DEPTH:
@@ -124,7 +126,7 @@ def redact(context, *, bounded: bool = True) -> dict:
         if isinstance(value, Mapping):
             out = {}
             for k, v in list(value.items()):
-                name = _key(k)
+                name = clean_text(_key(k))
                 out[name] = REDACTED if is_secret_key(name, secret) else _walk(v, depth + 1)
             return out
         if isinstance(value, (list, tuple)):
@@ -132,7 +134,8 @@ def redact(context, *, bounded: bool = True) -> dict:
                 return [_walk(value[0], depth + 1), REDACTED]
             return [_walk(v, depth + 1) for v in (value[:MAX_ITEMS] if bounded else value)]
         if isinstance(value, str):
-            text = str.__str__(value)
+            # NUL and lone surrogates: PostgreSQL's jsonb and UTF-8 refuse them.
+            text = clean_text(value)
             return text[:MAX_CONTEXT_VALUE] if bounded else text
         if isinstance(value, (int, float, bool)) or value is None:
             return value

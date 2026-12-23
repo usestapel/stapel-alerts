@@ -190,6 +190,47 @@ def test_the_sync_switch_does_not_sleep_through_the_schedule_either(settings, mo
     assert len(transport.buffer) == 5
 
 
+def test_a_sync_reporter_keeps_what_one_capture_did_not_attempt(settings, monkeypatch):
+    """More than ``SYNC_MAX_EVENTS`` held: one capture sends that many, the
+    rest stay held for the next ones, none is lost or sent twice."""
+    import uuid
+
+    _reporter(settings, DELIVERY="sync", RETRY_BACKOFF=[], BUFFER_MAX=500)
+    posted = []
+    monkeypatch.setattr(transport, "_post", lambda batch: posted.extend(e["message"] for e in batch) or True)
+    held = [f"held-{i}" for i in range(30)]
+    transport.hold([transport.wire_event({"event_id": str(uuid.uuid4()), "message": m}) for m in held])
+
+    assert capture("new") is True
+    assert len(posted) == transport.SYNC_MAX_EVENTS and "new" in posted
+    assert len(transport.buffer) == 31 - transport.SYNC_MAX_EVENTS
+    for i in range(3):
+        assert capture(f"next-{i}") is True
+    assert len(transport.buffer) == 0
+    assert sorted(posted) == sorted(held + ["new"] + [f"next-{i}" for i in range(3)])
+
+
+def test_a_sync_capture_does_not_wait_for_another_threads_post(settings, monkeypatch):
+    """The worker is mid-POST to an owner that takes its time: a sync
+    capture in a request thread holds its event and returns."""
+    _reporter(settings, RETRY_BACKOFF=[])
+    post = _GatedPost()
+    monkeypatch.setattr(transport, "_post", post)
+    assert capture("by the worker") is True
+    assert post.entered.wait(5)
+    settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "DELIVERY": "sync"}
+    try:
+        started = time.monotonic()
+        assert capture("in a request") is True
+        took = time.monotonic() - started
+    finally:
+        post.gate.set()
+    assert took < 0.5
+    assert stapel_alerts.flush(5) is True
+    sent = [e["message"] for _, batch in post.calls for e in batch]
+    assert sorted(sent) == ["by the worker", "in a request"]
+
+
 # ── Overflow drops the new item, once loudly ────────────────────────────
 
 

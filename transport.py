@@ -105,6 +105,28 @@ class _Buffer:
         self.parked_reasons: dict[str, int] = {}
         self.parked_recent: deque = deque(maxlen=10)
         self.last_parked_digest: float = 0.0
+        #: Owner mode: events one attempt took out to store, by ``id``. Nobody
+        #: else attempts them; still counted as held until the attempt ends.
+        self.taken: dict[int, dict] = {}
+        #: Owner mode: events stored inside a caller's open transaction, in
+        #: groups (``_Pending``) that its commit releases. Nobody else
+        #: attempts them; held again when that transaction is over uncommitted.
+        self.pending: list = []
+
+    def take(self, events: list[dict]) -> None:
+        with self._lock:
+            for event in events:
+                self.taken[id(event)] = event
+
+    def untake(self, events: list[dict]) -> None:
+        with self._lock:
+            for event in events:
+                self.taken.pop(id(event), None)
+
+    def in_flight(self) -> int:
+        """Events in caller transactions that are still tracked."""
+        with self._lock:
+            return sum(len(group.events) for group in self.pending)
 
     def push(self, payload: dict, maximum: int) -> int:
         """Append; return how many of the oldest were dropped to fit."""
@@ -135,10 +157,19 @@ class _Buffer:
             self._items = deque(item for item in self._items if id(item) not in gone)
 
     def peek(self) -> list[dict]:
+        """Everything not yet stored for good: held, being attempted, and
+        stored in a caller's transaction that has not committed."""
         with self._lock:
-            return list(self._items)
+            pending = [event for group in self.pending for event in group.events]
+            return list(self._items) + list(self.taken.values()) + pending
 
     def __len__(self) -> int:
+        with self._lock:
+            pending = sum(len(group.events) for group in self.pending)
+            return len(self._items) + len(self.taken) + pending
+
+    def held_count(self) -> int:
+        """Events waiting for an attempt (neither taken nor pending)."""
         with self._lock:
             return len(self._items)
 
@@ -170,6 +201,8 @@ class _Buffer:
             self.parked_reasons = {}
             self.parked_recent.clear()
             self.last_parked_digest = 0.0
+            self.taken = {}
+            self.pending = []
 
     def after_fork(self) -> None:
         """A forked child: a fresh lock, and none of the parent's backlog."""
@@ -179,8 +212,11 @@ class _Buffer:
 
 buffer = _Buffer()
 
-#: Serialises reporter deliveries, so the sync path and the worker never
-#: interleave a drain and a re-buffer.
+#: Serialises the buffer's bookkeeping. Never held across a database call or
+#: a network call that a request thread waits for: the owner mode takes its
+#: events under it, stores without it and records the outcome under it again;
+#: the reporter holds it across its POST, and a sync capture that finds it
+#: taken only holds its event (``send``).
 _report_lock = threading.Lock()
 
 
@@ -188,37 +224,92 @@ _report_lock = threading.Lock()
 #: ones first, then the oldest held. The rest wait for the next attempt.
 SYNC_MAX_EVENTS = 10
 
+#: The longest an owner-mode store waits for a row lock (PostgreSQL), in
+#: milliseconds. Longer means another transaction holds the row: the event
+#: is held and goes again later.
+STORE_LOCK_TIMEOUT_MS = 500
+
+#: Seconds after which an event stored in a caller's transaction that never
+#: ended (its thread is stuck) is held again for anyone to attempt. A dead
+#: thread's events are held again at once.
+IN_FLIGHT_STALE_SECONDS = 300.0
+
 
 def send(payload: dict) -> bool:
     """Deliver one payload in the caller's thread (``DELIVERY = "sync"``).
 
     Returns whether it reached a store. Inside a backoff window it is only
-    held; at most ``SYNC_MAX_EVENTS`` events are attempted per call.
+    held; at most ``SYNC_MAX_EVENTS`` events are attempted per call. Never
+    waits for another thread's delivery: a reporter mid-POST in another
+    thread means this payload is held for the next attempt.
     """
-    return deliver([payload], respect_backoff=True, limit=SYNC_MAX_EVENTS)
+    return deliver([payload], respect_backoff=True, limit=SYNC_MAX_EVENTS, wait=False)
 
 
 def deliver(
-    payloads: list[dict], *, respect_backoff: bool, force: bool = False, limit: int | None = None
+    payloads: list[dict],
+    *,
+    respect_backoff: bool,
+    force: bool = False,
+    limit: int | None = None,
+    wait: bool = True,
 ) -> bool:
     """Route *payloads* to the store this process is configured for.
 
     ``force`` (``flush()``, the exit flush) attempts every held event, also
     one inside its own step of ``RETRY_BACKOFF``. ``limit`` bounds how many
-    events this call attempts."""
+    events this call attempts. ``wait=False``: a reporter does not wait for
+    another thread's attempt, it holds *payloads* instead."""
     if resolve_mode() == "owner":
         return _store(payloads, respect_backoff=respect_backoff, force=force, limit=limit)
-    return _report(payloads, respect_backoff=respect_backoff, force=force, limit=limit)
+    return _report(payloads, respect_backoff=respect_backoff, force=force, limit=limit, wait=wait)
 
 
-def _unreachable_errors() -> tuple:
-    """Store failures that say the store cannot write anything now (the
+#: SQLSTATEs of a statement that waited out a row lock or lost a deadlock:
+#: another transaction holds the row, the store itself is fine.
+_LOCK_CONFLICT_STATES = frozenset({"55P03", "40P01"})
+#: SQLSTATEs of a ProgrammingError that means the schema is missing (before
+#: ``migrate``): undefined table, undefined column, undefined schema.
+_SCHEMA_MISSING_STATES = frozenset({"42P01", "42703", "3F000"})
+_SCHEMA_MISSING_TEXT = re.compile(
+    r"no such (table|column)|does not exist|closed database", re.IGNORECASE
+)
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    """The SQLSTATE of a database error (psycopg 3 or 2), if it carries one."""
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        state = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if isinstance(state, str) and state:
+            return state
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _lock_conflict(exc: BaseException) -> bool:
+    return _sqlstate(exc) in _LOCK_CONFLICT_STATES
+
+
+def _unreachable(exc: BaseException) -> bool:
+    """Whether a store failure says the store cannot write anything now (the
     database unreachable or restarting, its schema missing, the caller's
-    transaction broken), not that one event is bad."""
+    transaction broken), not that one event is bad or one row is locked."""
     from django.db import InterfaceError, OperationalError, ProgrammingError
     from django.db.transaction import TransactionManagementError
 
-    return (OperationalError, InterfaceError, ProgrammingError, TransactionManagementError)
+    if _lock_conflict(exc):
+        return False
+    if isinstance(exc, (OperationalError, InterfaceError, TransactionManagementError)):
+        return True
+    if isinstance(exc, ProgrammingError):
+        state = _sqlstate(exc)
+        if state is not None:
+            return state in _SCHEMA_MISSING_STATES
+        return bool(_SCHEMA_MISSING_TEXT.search(str(exc)))
+    return False
 
 
 def _caller_transaction():
@@ -226,14 +317,152 @@ def _caller_transaction():
     atomic block on it (a ``DELIVERY = "sync"`` capture in a request
     transaction); else None."""
     try:
-        from django.db import router, transaction
-
-        from .models import ErrorEvent
-
-        connection = transaction.get_connection(router.db_for_write(ErrorEvent))
+        connection = _store_connection()
         return connection if connection.in_atomic_block else None
     except Exception:
         return None
+
+
+def _store_connection():
+    from django.db import router, transaction
+
+    from .models import ErrorEvent
+
+    return transaction.get_connection(router.db_for_write(ErrorEvent))
+
+
+class _Token:
+    """One caller transaction, as far as its pending groups are concerned."""
+
+    __slots__ = ("drained",)
+
+    def __init__(self) -> None:
+        self.drained = False
+
+
+class _Pending:
+    """Events stored inside one caller transaction at one savepoint depth.
+
+    It is its own ``on_commit`` hook: Django runs it once the transaction
+    commits, and forgets it with a rolled-back savepoint or transaction. So
+    while the transaction is open, the hook still being in the connection's
+    ``run_on_commit`` says the events may yet commit; the hook gone, or the
+    transaction over without the hook having run, says they will not.
+    """
+
+    __slots__ = (
+        "events", "untracked", "thread", "connection", "sids", "token", "since",
+        "released", "expired",
+    )
+
+    def __init__(self, connection, token: _Token) -> None:
+        self.events: list[dict] = []
+        #: Events stored here but not tracked (the in-flight bound was
+        #: reached): counted as dropped if the transaction does not commit.
+        self.untracked = 0
+        self.thread = threading.current_thread()
+        self.connection = connection
+        self.sids = tuple(connection.savepoint_ids)
+        self.token = token
+        self.since = time.monotonic()
+        self.released = False
+        #: Held again before its transaction ended (stale, or its thread died).
+        self.expired = False
+
+    def __call__(self) -> None:
+        try:
+            _committed(self)
+        except Exception:  # pragma: no cover - never fail the host's commit
+            logger.debug("alerts: releasing committed events failed", exc_info=True)
+
+    def live(self) -> bool:
+        """Called by the owning thread: may these events still commit?"""
+        connection = self.connection
+        if not connection.in_atomic_block:
+            return False
+        try:
+            return any(entry[1] is self for entry in connection.run_on_commit)
+        except Exception:  # pragma: no cover - an unknown Django layout
+            return True
+
+
+def _committed(group: _Pending) -> None:
+    """The caller's transaction committed: its events are stored for good.
+    Then, outside any transaction now, the held events get one bounded
+    attempt, once per transaction."""
+    with _report_lock:
+        group.released = True
+        with buffer._lock:
+            if group in buffer.pending:
+                buffer.pending.remove(group)
+        if group.expired:
+            buffer.remove(group.events)
+        _forget_released()
+        drain = not group.token.drained and buffer.held_count() > 0
+        group.token.drained = True
+    if drain:
+        _store_outside([], respect_backoff=True, limit=SYNC_MAX_EVENTS, committing=group.token)
+
+
+def _reclaim(maximum: int, committing: _Token | None = None) -> None:
+    """Hold again what will not commit: this thread's groups whose
+    transaction or savepoint is over without the commit hook, any thread's
+    group past ``IN_FLIGHT_STALE_SECONDS`` or whose thread died. Caller holds
+    ``_report_lock``. Bookkeeping only, no database call."""
+    from ._delivery import record_dropped
+
+    if not buffer.pending:
+        return
+    me = threading.current_thread()
+    now = time.monotonic()
+    back: list[_Pending] = []
+    for group in list(buffer.pending):
+        if group.released:
+            continue
+        if group.thread is me:
+            if committing is not None and group.token is committing:
+                continue
+            if group.live():
+                continue
+        elif group.thread.is_alive() and now - group.since <= IN_FLIGHT_STALE_SECONDS:
+            continue
+        back.append(group)
+    if not back:
+        return
+    with buffer._lock:
+        for group in back:
+            if group in buffer.pending:
+                buffer.pending.remove(group)
+    lost = 0
+    for group in back:
+        group.expired = True
+        _hold(group.events, maximum)
+        lost += group.untracked
+    record_dropped("buffer_full", lost)
+
+
+def _track(stored: list[dict], connection, maximum: int) -> None:
+    """Remember events stored in the caller's open transaction until it ends.
+    Caller holds ``_report_lock``."""
+    from django.db import transaction
+
+    me = threading.current_thread()
+    sids = tuple(connection.savepoint_ids)
+    group = token = None
+    for candidate in buffer.pending:
+        if candidate.thread is me and candidate.connection is connection and not candidate.released:
+            token = candidate.token
+            if candidate.sids == sids:
+                group = candidate
+    if group is None:
+        group = _Pending(connection, token or _Token())
+        transaction.on_commit(group, using=connection.alias, robust=True)
+        with buffer._lock:
+            buffer.pending.append(group)
+    room = max(0, maximum - buffer.in_flight())
+    with buffer._lock:
+        group.events.extend(stored[:room])
+    group.untracked += len(stored) - min(len(stored), room)
 
 
 def _store(
@@ -243,64 +472,122 @@ def _store(
     and retried as a reporter holds what its owner did not store (a missing
     table before ``migrate``, a database restarting).
 
-    The first failure that says the store is unreachable
-    (``_unreachable_errors``) holds the rest of the attempt whole and marks
-    the store down, so an outage costs one store call per backoff step. A
-    failure of one event alone does not stop the others. Inside the caller's
-    transaction an event is stored there and released from the buffer only
-    once that transaction commits: a rollback keeps it held."""
+    The first failure that says the store is unreachable (``_unreachable``)
+    holds the rest of the attempt whole and marks the store down, so an
+    outage costs one store call per backoff step. A failure of one event
+    alone, or a row lock waited out (``STORE_LOCK_TIMEOUT_MS``), does not stop
+    the others.
+
+    Inside a caller's transaction only *payloads* are stored, in that
+    transaction, and they count as held until it commits; nothing else is
+    attempted there (``_store_inside``)."""
+    caller = _caller_transaction()
+    if caller is not None:
+        return _store_inside(payloads, caller, respect_backoff=respect_backoff)
+    return _store_outside(payloads, respect_backoff=respect_backoff, force=force, limit=limit)
+
+
+def _store_outside(
+    payloads: list[dict],
+    *,
+    respect_backoff: bool,
+    force: bool = False,
+    limit: int | None = None,
+    committing: _Token | None = None,
+) -> bool:
+    """Outside any caller transaction: *payloads* and the held events, each
+    in a transaction of its own. The events attempted are taken out under
+    the lock, stored without it, and the outcome is recorded under it."""
     from ._delivery import _clock
     from .conf import alerts_settings
 
     maximum = int(alerts_settings.BUFFER_MAX)
-    caller = _caller_transaction()
-    pending: list[dict] = []
     with _report_lock:
+        _reclaim(maximum, committing)
         _hold(payloads, maximum)
         if respect_backoff and _clock() < buffer.next_attempt_at:
-            return False
-        if caller is not None and caller.needs_rollback:
-            # Nothing can be written in a transaction that must roll back.
             return False
         batch = buffer.drain()
         due, waiting, early = _due(batch, force=force)
         due, deferred = _bound(due, payloads, limit)
-        buffer.kept_reasons = {}
-        buffer.last_cause = None
-        failed, stored, unreachable = _store_locally(due)
-        buffer.attempt_stored = bool(stored)
-        buffer.attempt_whole = unreachable is not None
-        if unreachable is not None:
-            buffer.last_cause = (
-                f"the local alert store is unreachable ({type(unreachable).__name__}); "
-                f"{len(failed)} event(s) held for retry"
-            )
-            logger.warning(
-                "alerts: the local alert store is unreachable (%s: %s); %d event(s) held for retry",
-                type(unreachable).__name__, str(unreachable).strip()[:200], len(failed),
-            )
-        elif failed:
-            buffer.last_cause = (
-                f"the local alert store did not store {len(failed)} event(s); held for retry"
-            )
-        if caller is not None:
-            pending = stored
-        delivered = _dispose(batch, due, failed, waiting + deferred + pending, maximum, early)
-    if pending:
-        from django.db import transaction
-
-        transaction.on_commit(lambda: _release(pending), using=caller.alias)
+        left = {id(event) for event in waiting + deferred}
+        for event in batch:
+            if id(event) in left:
+                buffer.push(event, maximum)
+        buffer.take(due)
+    try:
+        outcome = _store_locally(due)
+    except BaseException:
+        with _report_lock:
+            buffer.untake(due)
+            _hold(due, maximum)
+        raise
+    with _report_lock:
+        buffer.untake(due)
+        delivered = _settle_store(due, outcome, maximum, early) and not left
     _maybe_digest_parked()
     if not delivered:
         _maybe_fallback()
     return delivered
 
 
-def _release(events: list[dict]) -> None:
-    """The caller's transaction committed: what it stored leaves the buffer."""
+def _store_inside(payloads: list[dict], caller, *, respect_backoff: bool) -> bool:
+    """A capture inside the caller's open transaction: its own events are
+    stored there, in a savepoint each, with the lock wait bounded; nothing
+    held is attempted. They stay counted as held until the transaction
+    commits (``_Pending``)."""
+    from ._delivery import _clock
+    from .conf import alerts_settings
+
+    maximum = int(alerts_settings.BUFFER_MAX)
     with _report_lock:
-        buffer.remove(events)
-        _forget_released()
+        _reclaim(maximum)
+        if (respect_backoff and _clock() < buffer.next_attempt_at) or caller.needs_rollback:
+            # Inside a backoff window, or in a transaction that must roll
+            # back (nothing can be written in it): only held.
+            _hold(payloads, maximum)
+            return False
+    if not payloads:
+        return True
+    try:
+        outcome = _store_locally(payloads)
+    except BaseException:
+        with _report_lock:
+            _hold(payloads, maximum)
+        raise
+    with _report_lock:
+        failed = {id(event) for event in outcome[0]}
+        stored = [event for event in payloads if id(event) not in failed]
+        if stored:
+            _track(stored, caller, maximum)
+        delivered = _settle_store(payloads, outcome, maximum, frozenset())
+    _maybe_digest_parked()
+    if not delivered:
+        _maybe_fallback()
+    return delivered
+
+
+def _settle_store(due: list[dict], outcome, maximum: int, early) -> bool:
+    """Record one store attempt's outcome. Caller holds ``_report_lock``."""
+    failed, stored, unreachable = outcome[0], outcome[1], outcome[2]
+    buffer.kept_reasons = dict(outcome[3]) if len(outcome) > 3 else {}
+    buffer.last_cause = None
+    buffer.attempt_stored = bool(stored)
+    buffer.attempt_whole = unreachable is not None
+    if unreachable is not None:
+        buffer.last_cause = (
+            f"the local alert store is unreachable ({type(unreachable).__name__}); "
+            f"{len(failed)} event(s) held for retry"
+        )
+        logger.warning(
+            "alerts: the local alert store is unreachable (%s: %s); %d event(s) held for retry",
+            type(unreachable).__name__, str(unreachable).strip()[:200], len(failed),
+        )
+    elif failed:
+        buffer.last_cause = (
+            f"the local alert store did not store {len(failed)} event(s); held for retry"
+        )
+    return _dispose(due, due, failed, [], maximum, early)
 
 
 def _bound(due: list[dict], payloads: list[dict], limit: int | None):
@@ -323,31 +610,74 @@ def _bound(due: list[dict], payloads: list[dict], limit: int | None):
 
 
 def _store_locally(payloads: list[dict]):
-    """``(failed, stored, unreachable)``: *unreachable* is the error that
-    stopped the attempt (everything from that event on is in *failed*)."""
+    """``(failed, stored, unreachable, reasons)``: *unreachable* is the error
+    that stopped the attempt (everything from that event on is in *failed*);
+    *reasons* says why each failed event was kept (``_held_key`` → reason).
+
+    Each event is stored in a transaction of its own, or a savepoint inside
+    the caller's, with its lock wait bounded (``_record_bounded``): a failed
+    store leaves the caller's transaction usable."""
     from .conf import alerts_settings
-    from .services import record
 
     # The ids were minted in this process: it is their source.
     source = alerts_settings.SERVICE or "unknown"
-    stop = _unreachable_errors()
     failed: list[dict] = []
     stored: list[dict] = []
+    reasons: dict = {}
     for index, payload in enumerate(payloads):
         try:
-            record(**_as_record_kwargs(payload), source=source)
-        except stop as exc:
-            rest = payloads[index:]
-            for event in rest:
-                _note_reason(event, "store_failed")
-            return failed + rest, stored, exc
-        except Exception:
-            logger.warning("alerts: local store failed", exc_info=True)
+            _record_bounded(payload, source)
+        except Exception as exc:
+            if _unreachable(exc):
+                rest = payloads[index:]
+                for event in rest:
+                    reasons[_held_key(event)] = "store_failed"
+                return failed + rest, stored, exc, reasons
+            if _lock_conflict(exc):
+                logger.warning("alerts: local store waited out a row lock; the event is held")
+            else:
+                logger.warning("alerts: local store failed", exc_info=True)
             failed.append(payload)
-            _note_reason(payload, "store_failed")
+            reasons[_held_key(payload)] = "store_failed"
         else:
             stored.append(payload)
-    return failed, stored, None
+    return failed, stored, None, reasons
+
+
+def _record_bounded(payload: dict, source: str):
+    """``services.record`` in a savepoint (or a transaction) of its own,
+    waiting at most ``STORE_LOCK_TIMEOUT_MS`` for a row lock on PostgreSQL.
+
+    The bound is ``SET LOCAL``-scoped to that savepoint: restored before it
+    is released, undone with it when the store fails, so it never reaches a
+    statement of the caller's."""
+    from django.db import transaction
+
+    from . import services
+
+    connection = _store_connection()
+    inside = connection.in_atomic_block
+    with transaction.atomic(using=connection.alias):
+        previous = _bound_lock_wait(connection)
+        result = services.record(**_as_record_kwargs(payload), source=source)
+        if inside and previous is not None:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT set_config('lock_timeout', %s, true)", [previous])
+    return result
+
+
+def _bound_lock_wait(connection) -> str | None:
+    """Set this transaction's ``lock_timeout``; return the previous one.
+    None when the database has no such setting (not PostgreSQL)."""
+    if connection.vendor != "postgresql":
+        return None
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT previous, set_config('lock_timeout', %s, true) "
+            "FROM (SELECT current_setting('lock_timeout') AS previous OFFSET 0) AS current",
+            [f"{int(STORE_LOCK_TIMEOUT_MS)}ms"],
+        )
+        return cursor.fetchone()[0]
 
 
 def _as_record_kwargs(payload: dict) -> dict:
@@ -381,7 +711,12 @@ def _as_record_kwargs(payload: dict) -> dict:
 
 
 def _report(
-    payloads: list[dict], *, respect_backoff: bool, force: bool = False, limit: int | None = None
+    payloads: list[dict],
+    *,
+    respect_backoff: bool,
+    force: bool = False,
+    limit: int | None = None,
+    wait: bool = True,
 ) -> bool:
     """Reporter mode: try the owner once, with everything the buffer holds.
 
@@ -389,14 +724,18 @@ def _report(
     chunk refused as a whole stops the attempt and it and everything after
     it go back into the buffer, in order, the owner marked down. Events the
     receiver kept one by one while it stored others do not mark it down
-    (``_park_overdue``).
+    (``_park_overdue``). ``wait=False`` (a sync capture): when another
+    thread is mid-attempt, *payloads* are only held.
     """
     from ._delivery import _clock
     from .conf import alerts_settings
     from .serializers import MAX_BATCH
 
     maximum = int(alerts_settings.BUFFER_MAX)
-    with _report_lock:
+    if not _report_lock.acquire(blocking=wait):
+        _hold(payloads, maximum)
+        return False
+    try:
         _hold(payloads, maximum)
         if respect_backoff and _clock() < buffer.next_attempt_at:
             return False
@@ -406,6 +745,8 @@ def _report(
         due, deferred = _bound(due, payloads, limit)
         undelivered = _send(due, MAX_BATCH) if due else []
         delivered = _dispose(batch, due, undelivered, waiting + deferred, maximum, early)
+    finally:
+        _report_lock.release()
     _maybe_digest_refused()
     _maybe_digest_parked()
     if not delivered:

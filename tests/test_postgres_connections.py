@@ -49,22 +49,23 @@ def persistent_connections(monkeypatch):
 
 @pytest.fixture
 def gated_record(monkeypatch):
-    """``services.record`` that pauses right AFTER storing the event "first":
-    the worker is then between events, connection open, inside its batch."""
-    from stapel_alerts import services
+    """The worker's store of one event, paused right AFTER the event "first"
+    is stored and committed: the worker is then between events, connection
+    open, inside its batch."""
+    from stapel_alerts import transport
 
-    real = services.record
+    real = transport._record_bounded
     gate = threading.Event()
     reached = threading.Event()
 
-    def _record(**kwargs):
-        result = real(**kwargs)
-        if kwargs.get("message") == "first":
+    def _record(payload, source):
+        result = real(payload, source)
+        if payload.get("message") == "first":
             reached.set()
             gate.wait(10)
         return result
 
-    monkeypatch.setattr(services, "record", _record)
+    monkeypatch.setattr(transport, "_record_bounded", _record)
     yield gate, reached
     gate.set()
 

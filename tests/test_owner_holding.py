@@ -14,7 +14,7 @@ import logging
 import uuid
 
 import pytest
-from django.db import InterfaceError, OperationalError, transaction
+from django.db import InterfaceError, OperationalError, ProgrammingError, transaction
 
 import stapel_alerts
 from stapel_alerts import _delivery, services, transport
@@ -118,6 +118,59 @@ def test_a_failure_of_one_event_does_not_stop_the_others(settings, monkeypatch):
     assert sorted(stored_messages()) == ["a", "b", "c"]
     assert _held() == ["bad-1", "bad-2"]
     assert transport.buffer.down_since is None
+
+
+def test_a_programming_error_of_one_event_does_not_hold_the_others(settings, monkeypatch):
+    """A ProgrammingError of the event's own (a value the driver cannot
+    adapt) is that event's failure; only a missing schema stops an attempt."""
+    _owner(settings, RETRY_BACKOFF=[])
+    real = services.record
+
+    def _record(**kwargs):
+        if kwargs["message"] == "poison":
+            raise ProgrammingError("can't adapt type 'Thing'")
+        return real(**kwargs)
+
+    monkeypatch.setattr(services, "record", _record)
+    transport.deliver([_payload("poison")], respect_backoff=False)
+    for i in range(5):
+        transport.deliver([_payload(f"g{i}")], respect_backoff=False)
+    assert sorted(stored_messages()) == [f"g{i}" for i in range(5)]
+    assert _held() == ["poison"]
+    assert transport.buffer.down_since is None
+
+
+class _State(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+def _caused(error, message, sqlstate=None):
+    exc = error(message)
+    if sqlstate:
+        exc.__cause__ = _State(sqlstate)
+    return exc
+
+
+@pytest.mark.parametrize(
+    "exc, unreachable",
+    [
+        (_caused(OperationalError, "could not connect to server"), True),
+        (_caused(InterfaceError, "connection already closed"), True),
+        (_caused(OperationalError, "no such table: stapel_alerts_receivedevent"), True),
+        (_caused(OperationalError, "canceling statement due to lock timeout", "55P03"), False),
+        (_caused(OperationalError, "deadlock detected", "40P01"), False),
+        (_caused(ProgrammingError, 'relation "x" does not exist', "42P01"), True),
+        (_caused(ProgrammingError, 'column "y" does not exist', "42703"), True),
+        (_caused(ProgrammingError, "can't adapt type 'Thing'"), False),
+        (_caused(ProgrammingError, "syntax error", "42601"), False),
+        (_caused(ProgrammingError, "Cannot operate on a closed database."), True),
+    ],
+    ids=lambda v: v if isinstance(v, bool) else str(v)[:40],
+)
+def test_what_says_the_store_is_unreachable(exc, unreachable):
+    assert transport._unreachable(exc) is unreachable
 
 
 def test_a_sync_capture_inside_the_backoff_window_does_not_touch_the_store(

@@ -242,7 +242,9 @@ def _loop(state: _State) -> None:
                 if state.items:
                     pending = True
                 else:
-                    pending = len(buffer) > 0 and (state.force or retry_timer_armed())
+                    # Only what this worker may attempt: not events in a
+                    # caller's open transaction or another thread's attempt.
+                    pending = buffer.held_count() > 0 and (state.force or retry_timer_armed())
                 due = state.force or now >= buffer.next_attempt_at
                 if pending and due:
                     attempt = True

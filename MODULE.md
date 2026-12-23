@@ -149,12 +149,29 @@ hides a live bug behind one marked fixed, and that failure is silent.
   stops, so an idle process holds no backend whatever `CONN_MAX_AGE` says.
   Because the store is written outside the caller's transaction, an alert
   raised inside a transaction that later rolls back is kept. With
-  `DELIVERY="sync"` an owner stores inside the caller's transaction, and
-  what it stored there leaves the outage buffer only on the outermost
-  commit (`transaction.on_commit`): a rollback keeps it held. An owner's
+  `DELIVERY="sync"` a capture inside the caller's open transaction stores
+  only its own event, in a savepoint of that transaction, and attempts
+  nothing else; the event is in flight (`transport._Pending`, its own
+  `on_commit` hook) and no other thread and no worker attempts it. The
+  commit releases it and gives the held events one bounded attempt, outside
+  the transaction; a rolled-back transaction or savepoint (the hook gone
+  from `run_on_commit`, or the transaction over without it) holds it again
+  at that thread's next capture; a dead thread's or a stale
+  (`IN_FLIGHT_STALE_SECONDS`) mark is held again by anyone. Held events are
+  attempted only outside a caller transaction. `transport._report_lock` is
+  never held across a store: events are taken under it, stored without it,
+  settled under it. Every owner-mode store waits at most
+  `STORE_LOCK_TIMEOUT_MS` for a row lock on PostgreSQL (`SET LOCAL`, scoped
+  to its savepoint and restored before the release); a lock waited out is
+  one event held, not an unreachable store. Do not hold a lock of this
+  library across a database or network call a request thread waits for, and
+  do not attempt held events inside a caller's transaction: that is how two
+  requests deadlocked half in Python, half in PostgreSQL. An owner's
   first store failure that says the store is unreachable
-  (`transport._unreachable_errors`) holds the rest of the attempt and backs
-  off; do not loop over every held event against a dead database. The caller's
+  (`transport._unreachable`: a connection or operational error other than a
+  lock timeout or deadlock, a broken transaction, a `ProgrammingError` only
+  for a missing table, column or schema) holds the rest of the attempt and
+  backs off; do not loop over every held event against a dead database. The caller's
   `context` is copied at capture time by a walk (`transport.json_safe`):
   every `Mapping` (not only `dict`), dataclasses, namedtuples and
   pydantic-shaped models are walked with their keys; keys become plain

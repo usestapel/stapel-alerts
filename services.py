@@ -100,8 +100,19 @@ ALERTS_REDACT_FIELDS = (
 )
 
 
+_CASE_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
 def _normalise_name(name: str) -> str:
     return str(name).lower().replace("-", "_")
+
+
+def _name_forms(name: str) -> tuple[str, ...]:
+    """The spellings a key is matched in: as written, and with ``_`` at each
+    camelCase boundary (``secretKey`` -> ``secret_key``)."""
+    plain = _normalise_name(name)
+    split = _normalise_name(_CASE_BOUNDARY.sub("_", str(name)))
+    return (plain,) if split == plain else (plain, split)
 
 
 def secret_names() -> frozenset:
@@ -127,15 +138,16 @@ _META_HEADER_PREFIX = "http_"
 def is_secret_key(name: str, secret: frozenset) -> bool:
     """Whether a context key names a secret.
 
-    Exact match against *secret* (``secret_names()``), ignoring case and
-    treating ``-`` as ``_``, applied to the whole key and to each segment of
+    Exact match against *secret* (``secret_names()``), ignoring case,
+    treating ``-`` as ``_`` and a camelCase boundary as ``_`` too, applied to the whole key and to each segment of
     it, where segments are split on any character other than a letter, digit,
     ``_`` or ``-``; a segment with Django's ``HTTP_`` header prefix also
     matches without it. ``password_hint`` and ``passwords`` do not match
     ``password``.
     """
-    lowered = _normalise_name(name)
-    candidates = [lowered, *(s for s in _KEY_SEGMENT_SEPARATOR.split(lowered) if s)]
+    candidates = []
+    for form in _name_forms(name):
+        candidates += [form, *(s for s in _KEY_SEGMENT_SEPARATOR.split(form) if s)]
     for candidate in candidates:
         if candidate in secret:
             return True

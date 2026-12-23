@@ -98,3 +98,17 @@ def test_lazy_strings_and_addresses_keep_their_text():
         "net": "10.0.0.0/8",
         "iface": "10.0.0.1/24",
     }
+
+
+@pytest.mark.parametrize("key", ["secretKey", "apiKey", "xApiKey", "sessionId", "newPassword", "clientSecret", "accessToken"])
+def test_camel_case_names_are_matched(key):
+    from stapel_alerts.services import redact
+
+    assert redact({key: "v"}) == {key: "***"}
+
+
+@pytest.mark.parametrize("key", ["passwordHint", "tokenCount", "myToken"])
+def test_camel_case_near_misses_are_not(key):
+    from stapel_alerts.services import redact
+
+    assert redact({key: "v"}) == {key: "v"}

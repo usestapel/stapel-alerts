@@ -10,9 +10,10 @@ so the reporter's real ``_post`` and its error handling run):
 * the capture-time payload satisfies every constraint of
   ``ReportEventSerializer`` and of the store (no non-finite numbers, NULs or
   lone surrogates, non-blank vocabularies, a uuid or no ``user_id``);
-* a validation rejection (400/413/422) is bisected: healthy events of the
+* a validation rejection (400/413) is bisected: healthy events of the
   batch are delivered, the rejected one is dropped and counted. A 401, 403,
-  429, 5xx or a network error keeps the backoff and the buffer.
+  422 (nothing storable: the owner's store may be down), 429, 5xx or a
+  network error keeps the backoff and the buffer.
 """
 import decimal
 import io
@@ -234,7 +235,7 @@ def _reject_marked(status):
     return _override
 
 
-@pytest.mark.parametrize("status", [400, 413, 422])
+@pytest.mark.parametrize("status", [400, 413])
 def test_a_validation_rejection_drops_only_the_rejected_event(receiver, status):
     receiver.override = _reject_marked(status)
     dropped_before = transport.buffer.dropped
@@ -261,8 +262,8 @@ def test_a_rejected_batch_is_bisected_in_one_attempt(receiver):
 
 @pytest.mark.parametrize(
     "failure",
-    [401, 403, 429, 500, 503, urllib.error.URLError("refused")],
-    ids=["401", "403", "429", "500", "503", "network"],
+    [401, 403, 422, 429, 500, 503, urllib.error.URLError("refused")],
+    ids=["401", "403", "422", "429", "500", "503", "network"],
 )
 def test_other_failures_keep_the_buffer_and_the_backoff(receiver, failure):
     receiver.override = lambda body: failure

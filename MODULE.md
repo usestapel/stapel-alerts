@@ -139,7 +139,7 @@ hides a live bug behind one marked fixed, and that failure is silent.
   receiver's `ReportEventSerializer` (`transport.wire_event`: no NUL, lone
   surrogate or non-finite number, non-blank vocabularies, a uuid or no
   `user_id`), because the receiver refuses a batch as a whole. A batch it
-  still refuses for its content (400/413/422) is bisected: the rest is
+  still refuses for its content (400/413) is bisected: the rest is
   delivered, the refused event dropped and counted
   (`alerts_dropped_total{reason="rejected"}`); never re-buffer such a batch,
   it would ride along with every later event. The retry schedule is

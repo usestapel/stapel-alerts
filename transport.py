@@ -222,9 +222,12 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
 
 
 #: ``_post``'s answer when the owner refused the CONTENT of the batch (400,
-#: 413, 422): repeating it cannot succeed, so it is bisected, not held.
+#: 413): repeating it cannot succeed, so it is bisected, not held. Not 422:
+#: the receiver answers it when nothing could be stored, which is also what
+#: an owner with a broken database says, and that must stay loud (held,
+#: then the fallback), not be dropped.
 REJECTED = "rejected"
-_REJECTION_CODES = frozenset({400, 413, 422})
+_REJECTION_CODES = frozenset({400, 413})
 _REJECTION_WARNING_INTERVAL = 60.0
 _last_rejection_warning = 0.0
 _rejected_since_warning = 0
@@ -594,7 +597,8 @@ def wire_event(payload: dict) -> dict:
 def _post(batch: list[dict]):
     """POST the batch to the owner, once. Never raises, never sleeps.
 
-    True when stored, ``REJECTED`` when the owner refused its content, False
+    True when stored, ``REJECTED`` when the owner refused its content (400,
+    413), False
     for anything a later attempt could get through (a key, a rate limit, a
     5xx, the network).
     """

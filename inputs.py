@@ -102,38 +102,86 @@ class AlertsLogHandler(logging.Handler):
         pass
 
 
-def _message_of(record: logging.LogRecord):
-    """The record's message, never a container's repr.
+def _message_of(record: logging.LogRecord) -> str:
+    """``record.getMessage()`` as 0.5.2 sent it, with every value under a
+    secret key name masked (``redaction.safe_str``).
 
-    ``logger.error({...})`` hands the dict itself to ``capture()``, which
-    carries it walked and redacted. ``logger.error("payload %s", {...})``
-    is formatted with each container argument replaced by its walked,
-    redacted copy, so ``%s`` prints keys whose secret values are masked.
-    A scalar argument and an object's own ``__str__`` are formatted as
-    logging formats them.
+    ``logger.error({...})`` and ``logger.exception(exc)`` print the message
+    the way logging prints them; a container argument of
+    ``logger.error("payload %s", {...})`` is formatted masked, for ``%s``,
+    ``%r`` and ``%(key)s`` alike. A scalar argument and an object's own
+    ``__str__`` are formatted as logging formats them.
     """
-    from collections.abc import Mapping
-
     from . import redaction
-    from .transport import _fields, json_safe
 
-    def _safe(value):
-        if _fields(value) is not None or isinstance(value, (list, tuple, set, frozenset)):
-            return redaction.redact(json_safe(value), bounded=False)
-        return value
-
-    if not isinstance(record.msg, str):
-        return record.msg
+    text = redaction.safe_str(record.msg)
     args = record.args
     if not args:
-        return record.msg
+        return text
     try:
-        if isinstance(args, Mapping):
-            # One mapping argument: ``%s`` prints it, ``%(key)s`` reads it.
-            return record.msg % _safe(args)
-        return record.msg % tuple(_safe(arg) for arg in args)
+        return text % _masked_args(args)
     except Exception:
-        return record.msg
+        return text
+
+
+class _Masked:
+    """A logging argument that formats masked under ``%s`` and ``%r``."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value) -> None:
+        self.value = value
+
+    def __str__(self) -> str:
+        from . import redaction
+
+        return redaction.safe_str(self.value)
+
+    def __repr__(self) -> str:
+        from . import redaction
+
+        return redaction.safe_repr(self.value)
+
+
+class _MaskedMapping(dict):
+    """The single mapping argument of a record: ``%s`` prints it masked,
+    ``%(key)s`` reads one value, masked when its key names a secret."""
+
+    def __init__(self, mapping) -> None:
+        super().__init__(mapping)
+        self._original = mapping
+
+    def __getitem__(self, key):
+        from . import redaction
+        from .transport import _key
+
+        value = super().__getitem__(key)
+        if redaction.is_secret_key(_key(key), redaction.secret_names()):
+            return redaction.REDACTED
+        return _mask(value)
+
+    def __str__(self) -> str:
+        from . import redaction
+
+        return redaction.safe_repr(self._original)
+
+    __repr__ = __str__
+
+
+def _mask(value):
+    if value is None or isinstance(value, (str, int, float, complex, bytes)):
+        return value
+    if isinstance(value, BaseException) or type(value).__str__ is object.__str__:
+        return _Masked(value)
+    return value
+
+
+def _masked_args(args):
+    from collections.abc import Mapping
+
+    if isinstance(args, Mapping):
+        return _MaskedMapping(args)
+    return tuple(_mask(arg) for arg in args)
 
 
 def _excluded(logger_name: str, excluded) -> bool:

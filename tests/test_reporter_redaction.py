@@ -140,23 +140,20 @@ def _sent(wire) -> str:
     return b"".join(wire.bodies).decode()
 
 
-def test_a_dict_message_is_never_stringified(wire, queued):
-    """P8: ``capture({"password": ...})`` — the message is the type name, the
-    content travels walked and redacted in the context."""
+def test_a_dict_message_is_printed_masked(wire, queued):
+    """P8: ``capture({"password": ...})`` — the message is the dict as 0.5.2
+    printed it, with the secret's value masked."""
     assert capture({"password": "LEAK-message-7", "order": 42}) is True
     assert stapel_alerts.flush(3) is True
     assert "LEAK-message-7" not in _sent(wire) and "LEAK-message-7" not in "".join(queued)
-    row = ErrorEvent.objects.get()
-    assert row.message == "<dict>"
-    assert row.context["message"]["order"] == 42
-    assert row.context["message"]["password"] != "LEAK-message-7"
+    assert ErrorEvent.objects.get().message == "{'password': '***', 'order': 42}"
 
 
 @pytest.mark.parametrize(
     "value, message",
-    [(["token", "LEAK-list-8"], "<list>"), (7, "7"), (2.5, "2.5"), (True, "True"), (None, "")],
+    [(["token", "LEAK-list-8"], "['token', '***']"), (7, "7"), (2.5, "2.5"), (True, "True"), (None, "")],
 )
-def test_a_non_text_message_is_its_text_or_its_type_name(wire, value, message):
+def test_a_non_text_message_is_its_text_masked(wire, value, message):
     assert capture(value) is True
     assert stapel_alerts.flush(3) is True
     assert ErrorEvent.objects.get().message == message
@@ -175,13 +172,14 @@ def test_an_exception_whose_argument_is_a_dict_is_redacted_in_message_and_trace(
     assert stapel_alerts.flush(3) is True
     assert "LEAK-exc-9" not in _sent(wire) and "LEAK-exc-9" not in "".join(queued)
     row = ErrorEvent.objects.get()
-    assert row.message.startswith("ValueError: {") and '"id": 3' in row.message
+    assert row.message == "ValueError: {'password': '***', 'id': 3}"
     assert row.trace.rstrip().endswith(row.message), row.trace[-200:]
     assert "KeyError: 'inner'" in row.trace
 
 
 def test_a_logged_dict_argument_is_redacted(wire, queued):
-    """``logger.error("payload %s", {...})`` formats the dict into the message."""
+    """``logger.error("payload %s", {...})`` formats the dict into the message,
+    masked; so does ``logger.error({...})``."""
     import logging
 
     logging.getLogger("probe.app").error("payload %s", {"api_key": "LEAK-" + "log-10", "n": 1})
@@ -189,5 +187,4 @@ def test_a_logged_dict_argument_is_redacted(wire, queued):
     assert stapel_alerts.flush(3) is True
     assert "LEAK-log-10" not in _sent(wire) and "LEAK-log-11" not in _sent(wire)
     messages = sorted(ErrorEvent.objects.values_list("message", flat=True))
-    assert messages[0] == "<dict>"
-    assert messages[1].startswith("payload {") and "'n': 1" in messages[1]
+    assert messages == ["payload {'api_key': '***', 'n': 1}", "{'secret': '***'}"]

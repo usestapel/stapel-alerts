@@ -162,23 +162,18 @@ def _capture(
     from .conf import alerts_settings
     from .transport import clean_text, json_safe, wire_event
 
-    carried = None
     if isinstance(exc_or_message, BaseException):
         trace = _safe_trace(exc_or_message)
         message = f"{type(exc_or_message).__name__}: {_exc_text(exc_or_message)}"
         exc_class = type(exc_or_message).__name__
     else:
-        message, carried = _message_of(exc_or_message)
+        message = _message_of(exc_or_message)
         if exc_info and exc_info[0] is not None:
             trace = _safe_trace(exc_info[1]) if exc_info[1] is not None else ""
             exc_class = exc_info[0].__name__
         else:
             trace = ""
             exc_class = ""
-    if carried is not None:
-        context = {**(context or {})} if isinstance(context, dict) else {}
-        context.setdefault("message", carried)
-
     # Before anything hashes or encodes them: a lone surrogate makes the
     # fingerprint raise, and capture() would drop the alert.
     message = clean_text(message)
@@ -247,88 +242,42 @@ def _capture(
     return enqueue(payload)
 
 
-#: Values whose ``str`` is their own text, never a container's repr.
-_SCALARS = (str, int, float, bool)
-
-
-def _message_of(value) -> tuple[str, object]:
-    """``(message, carried)`` for a non-exception ``capture()`` argument.
-
-    A str, a number or a lazy translation is its text. A container (a dict,
-    a list, a dataclass, ...) is never stringified — its ``str`` is its
-    repr, which carries keys and values past redaction: the message is its
-    type name (``"<dict>"``) and the walked copy is *carried* into the
-    context under ``"message"``, where the key-name rule redacts it. Any
-    other object is its type name.
-    """
-    from .transport import _fields, json_safe
+def _message_of(value) -> str:
+    """The message for a non-exception ``capture()`` argument: its ``str``,
+    as 0.5.2 sent it, with every value under a secret key name masked
+    (``redaction.safe_str``). A container is never flattened past redaction."""
+    from . import redaction
 
     if value is None:
-        return "", None
-    if isinstance(value, str):
-        return str.__str__(value), None
-    if isinstance(value, bool):
-        return str(bool(value)), None
-    if isinstance(value, int):
-        return int.__repr__(value), None
-    if isinstance(value, float):
-        return float.__repr__(value), None
-    try:
-        from django.utils.functional import Promise
-
-        if isinstance(value, Promise):
-            return str(value), None
-    except Exception:  # pragma: no cover - Django is a dependency
-        pass
-    if _fields(value) is not None or isinstance(value, (list, tuple, set, frozenset)):
-        return f"<{type(value).__name__}>", json_safe(value)
-    return f"<{type(value).__name__}>", None
+        return ""
+    return redaction.safe_str(value)
 
 
 def _exc_text(exc: BaseException) -> str:
-    """The exception's own text, unless the default ``__str__`` would print a
-    container argument (``ValueError({"password": ...})``): then each such
-    argument is its walked, redacted copy as JSON, the rest as they are.
+    """``str(exc)`` with every value under a secret key name masked in its
+    arguments (``redaction.safe_str``). An exception class with its own
+    ``__str__`` keeps it: that text is the author's message."""
+    from . import redaction
 
-    An exception class with its own ``__str__`` keeps it: that text is the
-    author's message, as every error tracker sends it, and redaction (key
-    names in ``context``) does not read it.
-    """
-    try:
-        if type(exc).__str__ is not BaseException.__str__ or not _container_args(exc):
-            return str(exc)
-        import json
-
-        from . import redaction
-        from .transport import json_safe
-
-        parts = [
-            json.dumps(redaction.redact(json_safe(arg), bounded=False), ensure_ascii=False)
-            if not isinstance(arg, _SCALARS + (type(None),))
-            else str(arg)
-            for arg in exc.args
-        ]
-        return parts[0] if len(parts) == 1 else "(" + ", ".join(parts) + ")"
-    except Exception:
-        return f"<{type(exc).__name__}>"
-
-
-def _container_args(exc: BaseException) -> bool:
-    return any(not isinstance(arg, _SCALARS + (type(None),)) for arg in getattr(exc, "args", ()))
+    return redaction.safe_str(exc)
 
 
 def _safe_trace(exc: BaseException) -> str:
     """The formatted traceback, with the text of every exception in the chain
-    whose arguments are containers replaced by ``_exc_text``."""
+    that ``_exc_text`` masks replaced by the masked text."""
     trace = _trace_of(exc)
     seen = set()
     current = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if type(current).__str__ is BaseException.__str__ and _container_args(current):
+        try:
+            plain = str(current)
+        except Exception:
+            plain = None
+        safe = _exc_text(current)
+        if plain is not None and safe != plain:
             raw = "".join(traceback.format_exception_only(current))
-            safe = raw.replace(": " + str(current), ": " + _exc_text(current), 1)
-            trace = trace.replace(raw, safe)
+            trace = trace.replace(raw, raw.replace(": " + plain, ": " + safe, 1))
         current = current.__cause__ or current.__context__
     return trace
 

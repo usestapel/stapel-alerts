@@ -140,11 +140,219 @@ def redact(context, *, bounded: bool = True) -> dict:
     return _walk(context)
 
 
+#: The longest text ``safe_repr`` builds; the store keeps no more of a
+#: message (``services.MAX_TRACE``).
+MAX_TEXT = 60000
+#: How deep ``safe_repr`` walks; deeper is ``"<deep>"``.
+MAX_REPR_DEPTH = 32
+
+
+def safe_str(value) -> str:
+    """``str(value)`` with every value under a secret key name masked.
+
+    The text 0.5.2 put in a message, character for character, whenever no
+    secret name occurs in it, so the fingerprint taken over it is the same.
+    An object with its own ``__str__`` (a str, a number, a uuid, an exception
+    class that defines one) is that text; an exception with the default one
+    is its arguments as ``str`` prints them; anything else is ``safe_repr``.
+    """
+    try:
+        if isinstance(value, str):
+            return str.__str__(value)
+        if isinstance(value, BaseException):
+            if type(value).__str__ is not BaseException.__str__:
+                return str(value)
+            args = value.args
+            if not args:
+                return ""
+            if len(args) == 1:
+                return safe_str(args[0])
+            return safe_repr(args)
+        if type(value).__str__ is object.__str__:
+            return safe_repr(value)
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+def safe_repr(value) -> str:
+    """``repr(value)`` with every value under a secret key name masked.
+
+    Rendered like ``repr`` for dicts, lists, tuples, sets and frozensets
+    (their own ``__repr__`` only), exceptions with the default ``__repr__``,
+    str, bytes, numbers, None, stdlib value types (uuid, Decimal, date/time,
+    Enum, paths, ip addresses) and objects with ``object.__repr__`` (type and
+    address only). Any other object is its type name: its own ``repr`` may
+    print anything. A masked string is ``'***'``; a masked int is
+    ``normalise.INT_PLACEHOLDER``, which the fingerprint reads exactly as it
+    reads the number. Bounded by ``MAX_TEXT`` and ``MAX_REPR_DEPTH``.
+    """
+    try:
+        out: list[str] = []
+        _Repr(secret_names(), out).render(value, 0)
+        text = "".join(out)
+        return text[:MAX_TEXT]
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+class _Full(Exception):
+    pass
+
+
+class _Repr:
+    def __init__(self, secret: frozenset, out: list) -> None:
+        self.secret = secret
+        self.out = out
+        self.size = 0
+        self.path: set[int] = set()
+
+    def emit(self, text: str) -> None:
+        self.out.append(text)
+        self.size += len(text)
+        if self.size > MAX_TEXT:
+            raise _Full
+
+    def render(self, value, depth: int) -> None:
+        try:
+            self._render(value, depth)
+        except _Full:
+            if depth:
+                raise
+
+    def masked(self, value) -> None:
+        from .normalise import INT_PLACEHOLDER
+
+        if value is None or isinstance(value, bool):
+            self.emit(repr(value))
+        elif isinstance(value, int):
+            self.emit(INT_PLACEHOLDER)
+        else:
+            self.emit(repr(REDACTED))
+
+    def _render(self, value, depth: int) -> None:
+        if _value_type(value):
+            self.emit(repr(value))
+            return
+        if isinstance(value, (str, bytes, bytearray, bool, int, float, complex)) or value is None:
+            self.emit(_builtin_repr(value))
+            return
+        cls = type(value)
+        container = (
+            (isinstance(value, dict) and cls.__repr__ is dict.__repr__)
+            or (isinstance(value, list) and cls.__repr__ is list.__repr__)
+            or (isinstance(value, tuple) and cls.__repr__ is tuple.__repr__)
+            or (isinstance(value, set) and cls.__repr__ is set.__repr__)
+            or (isinstance(value, frozenset) and cls.__repr__ is frozenset.__repr__)
+            or (isinstance(value, BaseException) and cls.__repr__ is BaseException.__repr__)
+        )
+        if not container:
+            if cls.__repr__ is object.__repr__:
+                self.emit(object.__repr__(value))
+            else:
+                self.emit(f"<{cls.__name__}>")
+            return
+        if id(value) in self.path:
+            self.emit("{...}" if isinstance(value, dict) else "[...]")
+            return
+        if depth >= MAX_REPR_DEPTH:
+            self.emit("<deep>")
+            return
+        self.path.add(id(value))
+        try:
+            self._container(value, depth)
+        finally:
+            self.path.discard(id(value))
+
+    def _container(self, value, depth: int) -> None:
+        from .transport import _key
+
+        if isinstance(value, dict):
+            self.emit("{")
+            for index, (k, v) in enumerate(list(value.items())):
+                if index:
+                    self.emit(", ")
+                self.render(k, depth + 1)
+                self.emit(": ")
+                if is_secret_key(_key(k), self.secret):
+                    self.masked(v)
+                else:
+                    self.render(v, depth + 1)
+            self.emit("}")
+            return
+        if isinstance(value, BaseException):
+            self.emit(type(value).__name__)
+            self._items(value.args, "(", ")", depth, single_comma=False)
+            return
+        if isinstance(value, frozenset):
+            if not value:
+                self.emit("frozenset()")
+                return
+            self.emit("frozenset(")
+            self._items(list(value), "{", "}", depth)
+            self.emit(")")
+            return
+        if isinstance(value, set):
+            if not value:
+                self.emit("set()")
+                return
+            self._items(list(value), "{", "}", depth)
+            return
+        if isinstance(value, tuple):
+            self._items(value, "(", ")", depth, single_comma=True)
+            return
+        self._items(value, "[", "]", depth)
+
+    def _items(self, items, open_: str, close: str, depth: int, single_comma: bool = False) -> None:
+        items = list(items)
+        pair_secret = (
+            len(items) == 2 and isinstance(items[0], str) and is_secret_key(items[0], self.secret)
+        )
+        self.emit(open_)
+        for index, item in enumerate(items):
+            if index:
+                self.emit(", ")
+            if pair_secret and index == 1:
+                self.masked(item)
+            else:
+                self.render(item, depth + 1)
+        if single_comma and len(items) == 1:
+            self.emit(",")
+        self.emit(close)
+
+
+def _builtin_repr(value) -> str:
+    """The builtin ``repr`` of a scalar, never a subclass's override."""
+    for base in (bool, int, float, complex, str, bytes, bytearray):
+        if isinstance(value, base):
+            return base.__repr__(value)
+    return repr(value)
+
+
+def _value_type(value) -> bool:
+    import datetime
+    import decimal
+    import enum
+    import ipaddress
+    import pathlib
+    import uuid
+
+    return isinstance(
+        value,
+        (
+            uuid.UUID, decimal.Decimal, datetime.date, datetime.time, datetime.timedelta,
+            pathlib.PurePath, ipaddress._BaseAddress, ipaddress._BaseNetwork,
+        ),
+    ) or (isinstance(value, enum.Enum) and type(value).__repr__ is enum.Enum.__repr__)
+
+
 __all__ = [
     "ALERTS_REDACT_FIELDS",
     "MAX_CONTEXT_VALUE",
     "REDACTED",
     "is_secret_key",
     "redact",
+    "safe_repr",
+    "safe_str",
     "secret_names",
 ]

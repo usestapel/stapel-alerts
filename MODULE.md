@@ -266,14 +266,20 @@ secret, in the reporter (before queueing) and in the store (before writing).
   namedtuples and models walked by `json_safe` into dicts), and the second
   item of a two-item list whose first item is a secret name
   (`request.META.items()`).
-- **Containers outside `context`** are never stringified on the capture
-  path. `capture({...})` sends the message `"<dict>"` and carries the walked,
-  redacted copy in `context["message"]`. An exception whose default
-  `__str__` would print a container argument (`ValueError({...})`) has that
-  argument as its redacted copy, in the message and in the trace's
-  exception line, for every exception in the chain. The logging handler
-  formats `logger.error("x %s", {...})` with each container argument
-  redacted. An exception class with its own `__str__` keeps its text.
+- **Containers outside `context`** are printed masked: a message is what
+  0.5.2 put there (`str(value)`, `record.getMessage()`), with every value
+  under a secret key name replaced (`redaction.safe_str` / `safe_repr`: a
+  string `'***'`, an int `normalise.INT_PLACEHOLDER`, so the fingerprint
+  reads it as it read the number). That covers `capture({...})`,
+  `logger.error({...})`, `logger.error("x %s", {...})` (`%s`, `%r`,
+  `%(key)s`), `logger.exception(exc)` and an exception whose default
+  `__str__` prints its arguments (`ValueError({...})`), in the message and
+  in the trace's exception line, for every exception in the chain. Do not
+  change what these print: the fingerprint is taken over it, and a changed
+  text reopens every existing issue (`tests/test_fingerprint_stability.py`
+  pins 0.5.2's values). An exception class or object with its own
+  `__str__` keeps its text; an object inside a container whose `repr` is
+  its own is its type name.
 - **NOT redacted:** values are never read. A secret inside a value under an
   ordinary key (`{"note": "Bearer abc"}`, a URL with a token in its query),
   inside an exception's own `__str__`, a source line in a traceback, a

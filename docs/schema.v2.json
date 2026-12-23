@@ -311,7 +311,7 @@
     "/alerts/api/v1/report": {
       "post": {
         "operationId": "alerts_api_v1_report_create",
-        "description": "``POST /alerts/api/v1/report`` — a batch of events from a reporter.\n\n``AllowAny`` at the DRF layer and authenticated HERE, by service key,\nbecause a reporter has no session and no JWT: it is a process, not a\nperson. The key is looked up by hash (``Service.authenticate``), so the\nplaintext never reaches a query log.\n\nA staff session is also accepted, which is what makes the endpoint\ntestable and lets an operator replay an event by hand.\n\n**Permissions:** `AllowAny`",
+        "description": "202: every event was stored, grouped, ignored or found to be a duplicate. 207: the same body, and some events carry an addressed outcome — `refused_events` (will never be stored; drop exactly these) and `retry_events` (not stored now; send again). A 4xx refuses the request as a whole and addresses no event.\n\n**Permissions:** `AllowAny`",
         "tags": [
           "alerts"
         ],
@@ -340,6 +340,16 @@
         ],
         "responses": {
           "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportResult"
+                }
+              }
+            },
+            "description": ""
+          },
+          "207": {
             "content": {
               "application/json": {
                 "schema": {
@@ -895,6 +905,38 @@
           }
         }
       },
+      "ReasonEnum": {
+        "enum": [
+          "invalid",
+          "store_failed"
+        ],
+        "type": "string",
+        "description": "* `invalid` - invalid\n* `store_failed` - store_failed"
+      },
+      "RefusedEvent": {
+        "type": "object",
+        "description": "One event the receiver names in its answer.",
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ReasonEnum"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields that failed validation (reason invalid)."
+          }
+        },
+        "required": [
+          "event_id",
+          "reason"
+        ]
+      },
       "Report": {
         "type": "object",
         "properties": {
@@ -995,12 +1037,33 @@
           "duplicates": {
             "type": "integer",
             "description": "Events whose event_id this store already holds for the reporting service: not stored again, not counted again. Delivered, from the reporter's point of view."
+          },
+          "refused": {
+            "type": "integer",
+            "description": "len(refused_events)."
+          },
+          "refused_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RefusedEvent"
+            },
+            "description": "Events refused for good, by event_id. Drop exactly these; everything else in the batch was disposed of."
+          },
+          "retry_events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RefusedEvent"
+            },
+            "description": "Events not stored now (reason store_failed), by event_id. Keep and send them again; the duplicate check makes that safe."
           }
         },
         "required": [
           "accepted",
           "duplicates",
           "ignored",
+          "refused",
+          "refused_events",
+          "retry_events",
           "unstorable"
         ]
       },

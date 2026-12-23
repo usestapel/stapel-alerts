@@ -18,6 +18,12 @@ SETTABLE_STATUSES = (IssueStatus.NEW, IssueStatus.FIXED, IssueStatus.MUTED)
 #: reached with a service key from a process that may be looping.
 MAX_BATCH = 100
 
+#: Why ``POST /report`` names an event in its answer.
+#: ``invalid`` — refused for good: the event fails validation even after the
+#: receiver's repair. ``store_failed`` — not stored now; send it again.
+REASON_INVALID = "invalid"
+REASON_STORE_FAILED = "store_failed"
+
 
 class IssueSerializer(serializers.ModelSerializer):
     """The tracker row. What an agent lists, reads and reconciles against."""
@@ -166,6 +172,18 @@ class ReportSerializer(serializers.Serializer):
     events = ReportEventSerializer(many=True, max_length=MAX_BATCH)
 
 
+class RefusedEventSerializer(serializers.Serializer):
+    """One event the receiver names in its answer."""
+
+    event_id = serializers.UUIDField()
+    reason = serializers.ChoiceField(choices=[REASON_INVALID, REASON_STORE_FAILED])
+    fields = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        help_text="The fields that failed validation (reason invalid).",
+    )
+
+
 class ReportResultSerializer(serializers.Serializer):
     """What ``POST /report`` answers with: how the batch was disposed of."""
 
@@ -178,6 +196,17 @@ class ReportResultSerializer(serializers.Serializer):
         help_text="Events whose event_id this store already holds for the reporting "
         "service: not stored again, not counted again. Delivered, from the "
         "reporter's point of view."
+    )
+    refused = serializers.IntegerField(help_text="len(refused_events).")
+    refused_events = RefusedEventSerializer(
+        many=True,
+        help_text="Events refused for good, by event_id. Drop exactly these; "
+        "everything else in the batch was disposed of.",
+    )
+    retry_events = RefusedEventSerializer(
+        many=True,
+        help_text="Events not stored now (reason store_failed), by event_id. Keep "
+        "and send them again; the duplicate check makes that safe.",
     )
 
 
@@ -193,4 +222,7 @@ __all__ = [
     "ReportEventSerializer",
     "ReportSerializer",
     "ReportResultSerializer",
+    "RefusedEventSerializer",
+    "REASON_INVALID",
+    "REASON_STORE_FAILED",
 ]

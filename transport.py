@@ -232,17 +232,110 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
     """POST *batch* in chunks; return what is still undelivered, in order.
 
     The first failed chunk stops the attempt: it and everything after it are
-    held, whatever the failure. A refusal (400) is no proof of which event is
-    bad — an outage that starts or ends mid-attempt, or one misconfigured
-    replica, refuses healthy events too — so nothing is dropped on one.
+    held, whatever the failure. A refusal of the request (any 4xx) is no
+    proof of which event is bad — an outage that starts or ends mid-attempt,
+    or one misconfigured replica, refuses healthy events too — so nothing is
+    dropped on one. Only an answer that NAMES events is acted on per event:
+    the ``refused_events`` of a 2xx are dropped (``_drop_refused``), its
+    ``retry_events`` kept; a receiver that names none (0.5.2 and older) has
+    delivered the whole chunk.
     """
     sent = 0
+    kept: list[dict] = []
     while sent < len(batch):
         chunk = batch[sent:sent + chunk_size]
-        if not _post(chunk):
-            return batch[sent:]
+        answer = _post(chunk)
+        if not answer:
+            return kept + batch[sent:]
+        if isinstance(answer, _Answer):
+            kept += _settle(chunk, answer)
         sent += len(chunk)
-    return []
+    return kept
+
+
+def _settle(chunk: list[dict], answer: "_Answer") -> list[dict]:
+    """Apply an addressed answer to the chunk it answers; return what to keep.
+
+    Only ids that are in *chunk* count: an answer cannot drop anything else.
+    """
+    refused = {}
+    kept = []
+    for event in chunk:
+        event_id = event.get("event_id")
+        if event_id and event_id in answer.refused:
+            refused[event_id] = answer.refused[event_id]
+        elif event_id and event_id in answer.retry:
+            kept.append(event)
+    if refused:
+        _drop_refused(refused)
+    return kept
+
+
+class _Answer:
+    """What a 2xx said about individual events, by ``event_id``."""
+
+    __slots__ = ("refused", "retry")
+
+    def __init__(self, refused: dict | None = None, retry: set | None = None):
+        self.refused = refused or {}
+        self.retry = retry or set()
+
+
+def _read_answer(response) -> _Answer:
+    """The addressed part of a 2xx body; empty for any body that has none.
+
+    A 0.5.2 receiver answers ``{accepted, ignored, unstorable}``: nothing is
+    named, so nothing is dropped and the chunk is delivered.
+    """
+    try:
+        body = json.loads(response.read() or b"{}")
+    except Exception:
+        return _Answer()
+    if not isinstance(body, dict):
+        return _Answer()
+
+    def _named(key):
+        entries = body.get(key)
+        if not isinstance(entries, list):
+            return {}
+        named = {}
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("event_id"):
+                named[str(entry["event_id"])] = str(entry.get("reason") or "unknown")
+        return named
+
+    return _Answer(refused=_named("refused_events"), retry=set(_named("retry_events")))
+
+
+#: Seconds between two WARNINGs about refused events; the count is carried.
+REFUSAL_WARNING_INTERVAL = 60.0
+_refusal_warning = {"at": None, "count": 0, "reasons": {}}
+
+
+def _drop_refused(refused: dict) -> None:
+    """Count events the receiver refused by name, and warn, throttled."""
+    from ._delivery import record_dropped
+
+    by_reason: dict[str, int] = {}
+    for reason in refused.values():
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+    for reason, count in by_reason.items():
+        record_dropped(f"refused_{reason}", count)
+
+    state = _refusal_warning
+    state["count"] += len(refused)
+    for reason, count in by_reason.items():
+        state["reasons"][reason] = state["reasons"].get(reason, 0) + count
+    now = time.monotonic()
+    if state["at"] is not None and now - state["at"] < REFUSAL_WARNING_INTERVAL:
+        return
+    logger.warning(
+        "alerts: the alert store refused %d event(s) by id since the last warning "
+        "(%s); dropped them, kept the rest",
+        state["count"],
+        ", ".join(f"{r}: {n}" for r, n in sorted(state["reasons"].items())),
+    )
+    state.update(at=now, count=0, reasons={})
 
 
 def hold(payloads: list[dict]) -> None:
@@ -584,11 +677,13 @@ def wire_event(payload: dict) -> dict:
     return event
 
 
-def _post(batch: list[dict]) -> bool:
+def _post(batch: list[dict]) -> "_Answer | bool":
     """POST the batch to the owner, once. Never raises, never sleeps.
 
-    On a failure, records how the owner answered (``buffer.last_status``:
-    the HTTP status, or None when nothing answered) for the fallback digest.
+    The receiver's addressed answer on a 2xx (``_read_answer``), False on a
+    failure (``True`` from a replacement means delivered, nothing named). On a failure, records how the owner answered
+    (``buffer.last_status``: the HTTP status, or None when nothing answered)
+    for the fallback digest.
     """
     from .conf import alerts_settings
 
@@ -615,7 +710,7 @@ def _post(batch: list[dict]) -> bool:
         timeout = float(alerts_settings.TIMEOUT_SECONDS)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             if 200 <= response.status < 300:
-                return True
+                return _read_answer(response)
             buffer.last_status = response.status
             logger.warning("alerts: owner answered %s", response.status)
     except urllib.error.HTTPError as exc:
@@ -724,12 +819,14 @@ def reset() -> None:
 
     stop()
     buffer.reset()
+    _refusal_warning.update(at=None, count=0, reasons={})
 
 
 def _after_fork_in_child() -> None:
     global _report_lock
     _report_lock = threading.Lock()
     buffer.after_fork()
+    _refusal_warning.update(at=None, count=0, reasons={})
 
 
 __all__ = [

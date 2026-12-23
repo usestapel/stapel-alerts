@@ -43,6 +43,17 @@ WRITE_RECIPES = {
     ("POST", "/alerts/api/v1/report"): {
         "events": [{"message": "probe", "service": "svc-probe", "kind": "manual"}]
     },
+    # A per-status recipe, keyed with the code: a 207 names a refused event.
+    ("POST", "/alerts/api/v1/report", 207): {
+        "events": [
+            {"message": "probe", "event_id": "6f1c3f0e-5d0a-4c55-9a43-1f3c7c2b9d01"},
+            {
+                "message": "refused",
+                "event_id": "0b4f8a52-7f7e-4d0c-8e3a-5a1f0f4c2e77",
+                "occurred_at": "not a datetime",
+            },
+        ]
+    },
 }
 
 
@@ -106,13 +117,12 @@ def test_the_wire_matches_the_declared_response(staff_client, method, path, code
     if method == "GET":
         response = staff_client.get(url)
     else:
-        assert (method, path) in WRITE_RECIPES, (
+        recipe = WRITE_RECIPES.get((method, path, code), WRITE_RECIPES.get((method, path)))
+        assert recipe is not None, (
             f"{method} {path} declares a response body and has no request "
             "recipe in WRITE_RECIPES — an unchecked operation is a schema nobody proves"
         )
-        response = getattr(staff_client, method.lower())(
-            url, WRITE_RECIPES[(method, path)], format="json"
-        )
+        response = getattr(staff_client, method.lower())(url, recipe, format="json")
 
     assert response.status_code == code, response.content
     body = response.json()

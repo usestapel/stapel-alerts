@@ -46,6 +46,8 @@ from .errors import (
 from .models import ErrorEvent, Issue, IssueStatus, Service
 from .serializers import (
     MAX_BATCH,
+    REASON_INVALID,
+    REASON_STORE_FAILED,
     SETTABLE_STATUSES,
     ErrorEventSerializer,
     IssueDetailSerializer,
@@ -317,7 +319,15 @@ class ReportView(_AlertsView):
     parser_classes = [_ReportParser, FormParser, MultiPartParser]
     request_serializer_class = ReportSerializer
 
-    @extend_schema(request=ReportSerializer, responses={202: ReportResultSerializer})
+    @extend_schema(
+        request=ReportSerializer,
+        responses={202: ReportResultSerializer, 207: ReportResultSerializer},
+        description="202: every event was stored, grouped, ignored or found to be a "
+        "duplicate. 207: the same body, and some events carry an addressed outcome — "
+        "`refused_events` (will never be stored; drop exactly these) and "
+        "`retry_events` (not stored now; send again). A 4xx refuses the request as a "
+        "whole and addresses no event.",
+    )
     def post(self, request):
         service = self._authenticate(request)
         if isinstance(service, Response):
@@ -330,19 +340,28 @@ class ReportView(_AlertsView):
         if len(events) > MAX_BATCH:
             return StapelErrorResponse(400, ERR_400_BATCH_TOO_LARGE, {"max": MAX_BATCH})
 
-        serializer = (self.get_request_serializer_class() or ReportSerializer)(
-            data={"events": [_repaired(event) for event in events]}
-        )
-        if not serializer.is_valid():
-            return StapelErrorResponse(
-                400, ERR_400_INVALID_REPORT, {"detail": serializer.errors}
-            )
+        serializer_class = self.get_request_serializer_class() or ReportSerializer
+        repaired = [_repaired(event) for event in events]
+        serializer = serializer_class(data={"events": repaired})
+        refused_events = []
+        if serializer.is_valid():
+            valid = serializer.validated_data["events"]
+        else:
+            # Refused one by one only when every refused event can be named:
+            # an event without an id (a 0.5.2-or-older reporter) keeps the
+            # whole-batch 400 it always had.
+            valid, refused_events = _validate_each(serializer_class, repaired)
+            if refused_events is None:
+                return StapelErrorResponse(
+                    400, ERR_400_INVALID_REPORT, {"detail": serializer.errors}
+                )
 
         accepted = 0
         ignored = 0
         unstorable = 0
         duplicates = 0
-        for item in serializer.validated_data["events"]:
+        retry_events = []
+        for item in valid:
             payload = dict(item)
             # The key names the service. A reporter that claims to be another
             # service in the body does not get to: the key is the identity,
@@ -375,8 +394,15 @@ class ReportView(_AlertsView):
                     "(service=%r, level=%r)",
                     payload.get("service"), payload.get("level"), exc_info=True,
                 )
+                if payload.get("event_id"):
+                    # A store failure is no verdict on the event (a lock
+                    # timeout, a database restarting): the reporter keeps it
+                    # and sends it again, which its id makes safe.
+                    retry_events.append(
+                        {"event_id": str(payload["event_id"]), "reason": REASON_STORE_FAILED}
+                    )
 
-        if unstorable and not accepted and not duplicates:
+        if unstorable and not accepted and not duplicates and not refused_events:
             # Nothing in the batch survived: the reporter is sending something
             # this store cannot hold and should be told so, in a shape it can
             # act on, rather than being handed a 500 to retry for ever.
@@ -395,8 +421,15 @@ class ReportView(_AlertsView):
                 "ignored": ignored,
                 "unstorable": unstorable,
                 "duplicates": duplicates,
+                "refused": len(refused_events),
+                "refused_events": refused_events,
+                "retry_events": retry_events,
             },
-            status=http_status.HTTP_202_ACCEPTED,
+            status=(
+                http_status.HTTP_207_MULTI_STATUS
+                if refused_events or retry_events
+                else http_status.HTTP_202_ACCEPTED
+            ),
         )
 
     def _authenticate(self, request):
@@ -411,6 +444,37 @@ class ReportView(_AlertsView):
         if getattr(user, "is_staff", False):
             return None
         return StapelErrorResponse(401, ERR_401_SERVICE_KEY_REQUIRED)
+
+
+def _validate_each(serializer_class, events):
+    """``(valid, refused)`` validating *events* one at a time.
+
+    ``refused`` lists ``{event_id, reason, fields}`` for each invalid event;
+    it is None when an invalid event has no id to name it by (then the batch
+    is refused whole, as before).
+    """
+    valid, refused = [], []
+    for event in events:
+        single = serializer_class(data={"events": [event]})
+        if single.is_valid():
+            valid.extend(single.validated_data["events"])
+            continue
+        event_id = event.get("event_id") if isinstance(event, dict) else None
+        if not event_id:
+            return valid, None
+        refused.append({"event_id": str(event_id), "reason": REASON_INVALID, "fields": _fields_of(single.errors)})
+    return valid, refused
+
+
+def _fields_of(errors) -> list[str]:
+    """The field names in a one-event batch's errors (a list or an
+    index-keyed dict, depending on the DRF version)."""
+    nested = errors.get("events") if isinstance(errors, dict) else None
+    if isinstance(nested, dict):
+        nested = list(nested.values())
+    if isinstance(nested, list) and nested and isinstance(nested[0], dict):
+        return sorted(str(name) for name in nested[0])
+    return []
 
 
 #: Set once this process has said it receives reports from itself.

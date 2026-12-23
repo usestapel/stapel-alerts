@@ -2,9 +2,11 @@
 
 ``POST /report`` answers 202 when every event was disposed of, and 207 with
 the same body when some carry an addressed outcome: ``refused_events``
-(``{event_id, reason, fields}``, never storable — dropped by the reporter,
-counted in ``alerts_dropped_total{reason="refused_<reason>"}``, one throttled
-WARNING) and ``retry_events`` (a store failure — kept and sent again).
+(``{event_id, reason, fields}``, failing the library's own check — dropped by
+the reporter, counted in ``alerts_dropped_total{reason="refused_<reason>"}``,
+one throttled WARNING, the fallback digest) and ``retry_events`` (a store
+failure, or what a host's serializer refuses — kept and sent again). See
+``test_receiver_configuration`` for the rule that decides a drop.
 
 No dropping without an addressed signal: a whole-request 4xx still holds the
 batch, a 0.5.2 receiver (no list in its body) makes the reporter behave as
@@ -150,15 +152,19 @@ def test_nothing_storable_is_still_a_422(wire, monkeypatch):
 # ── the reporter against the real receiver ───────────────────────────────
 
 
-def test_the_reporter_drops_exactly_the_refused_and_keeps_the_rest(
-    wire, strict_host, dropped, caplog
-):
+def test_the_reporter_drops_exactly_the_refused_and_keeps_the_rest(wire, dropped, caplog):
+    """Refused for good = the library's own check (an ``occurred_at`` that is
+    not ISO 8601), beside events the same answer stored."""
+    def _payload(message, occurred_at=None):
+        payload = {"event_id": str(uuid.uuid4()), "message": message}
+        if occurred_at:
+            payload["occurred_at"] = occurred_at
+        return transport.wire_event(payload)
+
     with caplog.at_level(logging.WARNING, logger="stapel_alerts"):
-        for message in ("one", "REFUSE-a", "two", "REFUSE-b", "three"):
-            assert capture(message) is True
-        assert stapel_alerts.flush(3) is True
-        assert capture("REFUSE-c") is True
-        assert stapel_alerts.flush(3) is True
+        first = [_payload("one"), _payload("bad-a", "x"), _payload("two"), _payload("bad-b", "y")]
+        assert transport.deliver(first, respect_backoff=False) is True
+        assert transport.deliver([_payload("three"), _payload("bad-c", "z")], respect_backoff=False)
 
     assert sorted(stored_messages()) == ["one", "three", "two"]
     assert len(transport.buffer) == 0
@@ -167,6 +173,15 @@ def test_the_reporter_drops_exactly_the_refused_and_keeps_the_rest(
     warnings = [r for r in caplog.records if "refused" in r.getMessage() and "by id" in r.getMessage()]
     assert len(warnings) == 1, [r.getMessage() for r in warnings]
     assert "invalid: 2" in warnings[0].getMessage()
+
+
+def test_what_a_host_serializer_refuses_is_kept_not_dropped(wire, strict_host, dropped):
+    for message in ("one", "REFUSE-a", "two", "REFUSE-b", "three"):
+        assert capture(message) is True
+    assert stapel_alerts.flush(3) is False
+    assert sorted(stored_messages()) == ["one", "three", "two"]
+    assert [e["message"] for e in transport.buffer.peek()] == ["REFUSE-a", "REFUSE-b"]
+    assert dropped == [] and transport.buffer.dropped == 0
 
 
 def test_a_store_failure_is_kept_and_sent_again(wire, monkeypatch):

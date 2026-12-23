@@ -16,9 +16,9 @@ import pytest
 import stapel_alerts
 from stapel_alerts import transport
 from stapel_alerts._capture import capture
-from stapel_alerts.models import ErrorEvent, Issue, Service
+from stapel_alerts.models import ErrorEvent, Issue, ReceivedEvent, Service
 
-from .intake_harness import REPORTER, drain, wire_fixture  # noqa: F401 - fixture
+from .intake_harness import REPORTER, drain, stored_messages, wire_fixture  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -231,3 +231,22 @@ def test_the_ledger_is_swept_after_its_window(settings):
     assert ReceivedEvent.objects.count() == 2
     call_command("alerts_sweep")
     assert list(ReceivedEvent.objects.values_list("pk", flat=True)) == [fresh.pk]
+
+
+def test_a_redelivery_after_the_ledger_window_is_stored_again(wire):
+    """P9, the documented limit: past INTAKE_LEDGER_DAYS the key is gone and
+    a re-delivery is a second row. Pinned so a change of it is a decision."""
+    from datetime import timedelta
+
+    from django.core.management import call_command
+    from django.utils import timezone
+
+    released = {"yes": False}
+    wire.plan = lambda index, body: "lost" if index == 0 else "ok" if released["yes"] else "down"
+    assert capture("buffered-long") is True
+    assert stapel_alerts.flush(3) is False
+    ReceivedEvent.objects.update(received_at=timezone.now() - timedelta(days=8))
+    call_command("alerts_sweep")
+    released["yes"] = True
+    drain()
+    assert stored_messages().count("buffered-long") == 2

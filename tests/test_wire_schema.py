@@ -9,6 +9,9 @@ are pinned too: a receiver must never get stricter under the same number.
 """
 import hashlib
 import json
+import re
+import sys
+import types
 
 import pytest
 
@@ -16,21 +19,27 @@ from stapel_alerts.serializers import MAX_BATCH, WIRE_SCHEMA, ReportEventSeriali
 
 #: WIRE_SCHEMA -> sha256 of ``_shape()``. Never edit an entry: add one.
 SHAPES = {
-    1: "4d2caf37908d0048b2ff227844c9a92bd81a609380ec82d2c3dc71f460dd6e09",
+    1: "535eeec071337145cab27f78345652ab57b012757acad39d7050e7a824900242",
 }
 
 
 #: Code versioned with its own package: hashed by name and declared
 #: parameters only, never by source, so the digest does not move with the
-#: DRF, Django or Python version in the CI matrix.
+#: DRF, Django or Python version in the CI matrix. The standard library too.
 _FOREIGN = ("rest_framework", "django", "builtins", "collections", "abc")
 #: Declared kwargs that document a field and validate nothing.
 _DOCS_ONLY = {"help_text", "label", "style"}
+#: Attributes of a declared object that point back up the serializer tree.
+_BACK_REFERENCES = {"parent", "root", "context"}
 
 
 def _foreign(obj) -> bool:
-    module = getattr(obj, "__module__", "") or ""
-    return module.split(".")[0] in _FOREIGN
+    if isinstance(obj, types.ModuleType):
+        module = obj.__name__
+    else:
+        module = getattr(obj, "__module__", "") or ""
+    root = module.split(".")[0]
+    return root in _FOREIGN or root in sys.stdlib_module_names
 
 
 def _name(obj) -> str:
@@ -52,29 +61,43 @@ def _code(obj) -> str:
         return _name(obj)
     kept, previous = [], tokenize.NEWLINE
     skip = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type == tokenize.STRING and previous in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
-            continue
-        if token.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
-            previous = token.type
-        elif token.type not in (tokenize.COMMENT, tokenize.NL):
-            previous = token.type
-        if token.type not in skip:
-            kept.append(token.string)
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.STRING and previous in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            if token.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+                previous = token.type
+            elif token.type not in (tokenize.COMMENT, tokenize.NL):
+                previous = token.type
+            if token.type not in skip:
+                kept.append(token.string)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        # A lambda's source is the line around it: hash that line whole.
+        return source
     return "".join(kept)
 
 
-def _value(value):
+def _value(value, path=frozenset()):
     """A declared parameter, canonical: callables by name (and code, when it
-    is not foreign), validators by class and parameters."""
-    import re
+    is not foreign), validators by class and parameters, a field (a
+    ``child=``) as its own shape."""
+    from rest_framework.fields import Field
 
+    if isinstance(value, Field):
+        return _field(value)
+    if id(value) in path:
+        return "<cycle>"
+    path = path | {id(value)}
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [_value(v) for v in value]
+    if isinstance(value, (list, tuple)):
+        return [_value(v, path) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_value(v, path) for v in value), key=repr)
+    if isinstance(value, bytes):
+        return value.hex()
     if isinstance(value, dict):
-        return {str(k): _value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+        return {str(k): _value(v, path) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
     if isinstance(value, re.Pattern):
         return {"pattern": value.pattern, "flags": value.flags}
     if callable(value) and not isinstance(value, type) and hasattr(value, "__code__"):
@@ -82,7 +105,11 @@ def _value(value):
     if isinstance(value, type):
         return {"class": _name(value), "code": None if _foreign(value) else _code(value)}
     cls = type(value)
-    params = {k: _value(v) for k, v in sorted(vars(value).items()) if not k.startswith("_")} if hasattr(value, "__dict__") else {}
+    params = (
+        {k: _value(v, path) for k, v in sorted(vars(value).items())
+         if not k.startswith("_") and k not in _BACK_REFERENCES}
+        if hasattr(value, "__dict__") else {}
+    )
     return {"class": _name(cls), "code": None if _foreign(cls) else _code(cls), "params": params}
 
 
@@ -121,20 +148,106 @@ def _field(field) -> dict:
     }
 
 
-def _shape(event_cls=ReportEventSerializer, report_cls=ReportSerializer) -> dict:
-    """What decides whether an event is ``invalid``: each field (class, its
-    code when it is this library's, declared kwargs, every validator that is
-    not DRF's own), every method the serializers define (``validate``,
-    ``validate_<field>``, ``to_internal_value``...), and the batch bound.
+_CONSTANTS = (str, int, float, bool, bytes, tuple, list, dict, set, frozenset, re.Pattern, type(None))
 
-    DRF's and Django's own code is named, never hashed: what they validate is
-    decided by the parameters declared here, and their source changes with
-    their release."""
-    events = report_cls().fields["events"]
+
+def _code_objects(code):
+    yield code
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            yield from _code_objects(const)
+
+
+def _functions_of(obj):
+    if isinstance(obj, type):
+        for member in vars(obj).values():
+            if isinstance(member, property):
+                member = member.fget
+            member = getattr(member, "__func__", member)
+            if isinstance(member, types.FunctionType):
+                yield member
+    elif isinstance(obj, types.FunctionType):
+        yield obj
+
+
+def _refs(roots) -> dict:
+    """The globals the code in *roots* reads, followed through: a constant
+    or a regex by its value, a function or a class that is not foreign by
+    its code (and what that code reads in turn), a name read off a module
+    that is not foreign as that attribute. Names are sorted, so the digest
+    does not depend on the order a Python version lists them in."""
+    out: dict = {}
+    seen: set = set()
+    todo = list(roots)
+
+    def _take(key, value):
+        if key in out:
+            return
+        if isinstance(value, (types.FunctionType, type)):
+            if _foreign(value):
+                return
+            out[key] = {"code": _code(value)}
+            todo.append(value)
+        elif isinstance(value, _CONSTANTS):
+            out[key] = {"value": _value(value)}
+
+    while todo:
+        for func in _functions_of(todo.pop()):
+            if id(func) in seen:
+                continue
+            seen.add(id(func))
+            names = sorted({n for code in _code_objects(func.__code__) for n in code.co_names})
+            scope = func.__globals__
+            for name in names:
+                if name not in scope:
+                    continue
+                value = scope[name]
+                if isinstance(value, types.ModuleType):
+                    if _foreign(value):
+                        continue
+                    for attr in names:
+                        if hasattr(value, attr):
+                            _take(f"{value.__name__}.{attr}", getattr(value, attr))
+                    continue
+                _take(f"{func.__module__}.{name}", value)
+    return dict(sorted(out.items()))
+
+
+def _own_roots(*serializers) -> list:
+    """The classes and validators of this library (or a host) the rule runs."""
+    roots = []
+    for serializer in serializers:
+        roots += [k for k in type(serializer).__mro__ if not _foreign(k)]
+        for field in serializer.fields.values():
+            fields = [field] + [v for k, v in field._kwargs.items() if k == "child"]
+            for f in fields:
+                roots += [k for k in type(f).__mro__ if not _foreign(k)]
+                for v in f.validators:
+                    target = v if isinstance(v, types.FunctionType) else type(v)
+                    if not _foreign(target):
+                        roots.append(target)
+    return roots
+
+
+def _shape(report_cls=ReportSerializer) -> dict:
+    """What decides whether an event is ``invalid``: each field of the event
+    serializer *report_cls* validates its ``events`` by (class, its code when
+    it is this library's, declared kwargs, every validator that is not DRF's
+    own, a ``child=`` as its own shape), every method the serializers define
+    (``validate``, ``validate_<field>``, ``to_internal_value``...), the
+    globals that code reads (``_refs``), and the batch bound.
+
+    DRF's, Django's and the standard library's own code is named, never
+    hashed: what they validate is decided by the parameters declared here,
+    and their source changes with their release."""
+    report = report_cls()
+    events = report.fields["events"]
+    event = events.child
     return {
-        "fields": {name: _field(f) for name, f in sorted(event_cls().fields.items())},
-        "event_methods": _methods(event_cls),
+        "fields": {name: _field(f) for name, f in sorted(event.fields.items())},
+        "event_methods": _methods(type(event)),
         "report_methods": _methods(report_cls),
+        "refs": _refs(_own_roots(event, report)),
         "batch": {
             "max_length": events.max_length,
             "min_length": getattr(events, "min_length", None),
@@ -143,8 +256,15 @@ def _shape(event_cls=ReportEventSerializer, report_cls=ReportSerializer) -> dict
     }
 
 
-def _digest(event_cls=ReportEventSerializer, report_cls=ReportSerializer) -> str:
-    shape = _shape(event_cls, report_cls)
+def _digest(report_cls=None) -> str:
+    """The digest of the rule *report_cls* validates by; by default the
+    ``ReportSerializer`` the receiver's verdict (``views._validate_each``)
+    uses."""
+    if report_cls is None:
+        from stapel_alerts import views
+
+        report_cls = views.ReportSerializer
+    shape = _shape(report_cls)
     return hashlib.sha256(json.dumps(shape, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -258,7 +378,7 @@ def _report_of(event_cls):
 
 
 def test_an_unchanged_subclass_has_the_pinned_digest():
-    assert _digest(_Same, _report_of(_Same)) == _digest()
+    assert _digest(_report_of(_Same)) == _digest()
 
 
 @pytest.mark.parametrize(
@@ -267,13 +387,84 @@ def test_an_unchanged_subclass_has_the_pinned_digest():
     ids=lambda c: c.__name__,
 )
 def test_a_tightened_rule_fails_the_pin(mutant):
-    assert _digest(mutant, _report_of(mutant)) != _digest()
+    assert _digest(_report_of(mutant)) != _digest()
 
 
 def test_a_tightened_validate_moves_the_digest():
-    assert _digest(_TighterValidate, _report_of(_TighterValidate)) != _digest(_Validate, _report_of(_Validate))
+    assert _digest(_report_of(_TighterValidate)) != _digest(_report_of(_Validate))
 
 
 def test_a_lower_batch_bound_fails_the_pin():
     smaller = type("Report", (ReportSerializer,), {"events": ReportEventSerializer(many=True, max_length=10)})
-    assert _digest(ReportEventSerializer, smaller) != _digest()
+    assert _digest(smaller) != _digest()
+
+
+# ── the pin reads what the verdict reads ─────────────────────────────────
+
+
+def test_the_pin_reads_the_child_the_report_serializer_validates_by():
+    """The verdict validates by ``ReportSerializer``; a stricter child swapped
+    in there, with ``ReportEventSerializer`` itself unchanged, is a new rule."""
+    assert _digest(report_cls=_report_of(_MaxLength)) != _digest()
+
+
+def test_the_pin_reads_the_serializer_the_verdict_path_uses():
+    from stapel_alerts import views
+
+    assert views.ReportSerializer is ReportSerializer
+
+
+def _alnum_only(value):
+    return value.isalnum()
+
+
+_RELEASE_LIMIT = 64
+_RELEASE_PATTERN = __import__("re").compile(r"^[\w.+-]*$")
+
+
+def _release_ok(value):
+    return bool(_RELEASE_PATTERN.match(value))
+
+
+class _ByGlobals(ReportEventSerializer):
+    def validate_release(self, value):
+        if len(value) > _RELEASE_LIMIT or not _release_ok(value):
+            raise drf.ValidationError("bad release")
+        return value
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("_RELEASE_LIMIT", 8),
+        ("_RELEASE_PATTERN", __import__("re").compile(r"^[\w.]*$")),
+        ("_release_ok", _alnum_only),
+    ],
+    ids=["constant", "regex", "helper"],
+)
+def test_a_tightened_global_a_method_reads_fails_the_pin(monkeypatch, name, value):
+    report = _report_of(_ByGlobals)
+    before = _digest(report_cls=report)
+    monkeypatch.setitem(globals(), name, value)
+    assert _digest(report_cls=report) != before
+
+
+class _Tags(ReportEventSerializer):
+    tags = drf.ListField(child=drf.CharField(max_length=10), required=False)
+
+
+class _ShortTags(ReportEventSerializer):
+    tags = drf.ListField(child=drf.CharField(max_length=5), required=False)
+
+
+class _Labels(ReportEventSerializer):
+    labels = drf.DictField(child=drf.IntegerField(min_value=0), required=False)
+
+
+class _PositiveLabels(ReportEventSerializer):
+    labels = drf.DictField(child=drf.IntegerField(min_value=1), required=False)
+
+
+def test_a_field_with_a_child_is_pinned_by_its_child():
+    assert _digest(report_cls=_report_of(_Tags)) != _digest(report_cls=_report_of(_ShortTags))
+    assert _digest(report_cls=_report_of(_Labels)) != _digest(report_cls=_report_of(_PositiveLabels))

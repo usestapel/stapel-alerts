@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.1] — 2026-12-23
 
 Patch, security. No migration, no new setting.
 
@@ -10,6 +10,7 @@ Patch, security. No migration, no new setting.
 - Fixed: a two-item list whose first item is a secret key name (`request.META.items()`, a set of pairs) has its second item redacted.
 - Walked with their field names: dataclasses, namedtuples (were lists without names) and pydantic-shaped models. **Changed:** any other object in a context is its type name (`"<Foo>"`) instead of its `repr`; uuid, Decimal, date/time, timedelta, paths, bytes, classes and Enum values keep a bounded text. Generators and iterators are not consumed.
 - The copy is bounded before it is queued: `transport.JSON_SAFE_MAX_NODES` (2000 values), `JSON_SAFE_MAX_STRING` (2000 characters per string), `JSON_SAFE_MAX_CHARS` (256 000 in all), with a visible `"<truncated>"`; a key too long to keep whole drops its entry rather than being cut.
+- Known limits: A non-finite float, a NUL character or a lone surrogate in an event, or a `user_id` that is not a UUID, makes the owner refuse the report; in reporter mode the refused batch is kept and resent with later events until newer events displace it. Fixed in the next patch.
 
 ## [0.5.0] — 2026-12-23
 

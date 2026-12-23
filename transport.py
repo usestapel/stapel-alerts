@@ -246,54 +246,197 @@ def _hold(payloads: list[dict], maximum: int) -> None:
 
 #: How deep json_safe walks before a value becomes a marker.
 JSON_SAFE_MAX_DEPTH = 32
+#: How many values (containers and leaves) one copy holds; past it, the rest
+#: of each container is one ``"<truncated>"`` entry.
+JSON_SAFE_MAX_NODES = 2000
+#: The longest string value kept; longer ends in ``"<truncated>"``. The store
+#: keeps ``services.MAX_CONTEXT_VALUE`` (2000) of it anyway. A longer KEY is
+#: not cut: its entry is dropped for one ``"<truncated>"``.
+JSON_SAFE_MAX_STRING = 2000
+#: The total characters of keys and strings one copy holds.
+JSON_SAFE_MAX_CHARS = 256_000
+
+TRUNCATED = "<truncated>"
 
 
 def json_safe(value):
-    """A JSON-encodable deep copy of *value*, walked, never flattened.
+    """A JSON-encodable, bounded deep copy of *value*, walked, never flattened.
 
-    Containers are rebuilt: dict keys become strings (``str(k)``), lists,
-    tuples and sets become lists; a container already on the current path is
-    ``"<cycle>"`` and one past ``JSON_SAFE_MAX_DEPTH`` is ``"<deep>"``. Only a
-    LEAF json cannot encode becomes its ``repr``. Keys survive, which is what
-    lets the store redact by key name. Never raises.
+    Walked (keys kept): every ``collections.abc.Mapping`` (dict, mapping
+    proxies, request headers, ChainMap, environ-like objects), dataclass
+    instances, namedtuples and pydantic-shaped models (their fields as keys);
+    lists, tuples, sets and frozensets become lists. Keys become plain
+    ``str`` (see ``_key``). A container already on the current path is
+    ``"<cycle>"``, one past ``JSON_SAFE_MAX_DEPTH`` is ``"<deep>"``.
+
+    Leaves: str/int/float/bool/None as they are; uuid, Decimal, date/time,
+    Path, bytes and classes as a bounded text; any OTHER object as its type
+    name only (``"<Foo>"``), because its ``repr`` can carry a secret no key
+    name points at. Iterators and generators are leaves and are not consumed.
+
+    Bounded by ``JSON_SAFE_MAX_NODES`` / ``_STRING`` / ``_CHARS`` with a
+    visible ``"<truncated>"``. Keys survive, which is what lets the store
+    redact by key name. Never raises.
     """
-    return _walk(value, 0, set())
+    return _Walker().walk(value, 0)
 
 
-def _walk(value, depth: int, path: set):
-    if value is None or isinstance(value, (str, bool, int, float)):
-        return value
-    if isinstance(value, (dict, list, tuple, set, frozenset)):
+class _Walker:
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.chars = 0
+        self.path: set[int] = set()
+
+    def _text(self, text: str) -> str:
+        text = str.__str__(text)
+        room = max(0, min(JSON_SAFE_MAX_STRING, JSON_SAFE_MAX_CHARS - self.chars))
+        if len(text) > room:
+            text = text[:room] + TRUNCATED
+        self.chars += len(text)
+        return text
+
+    def walk(self, value, depth: int):
+        self.nodes += 1
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            return self._text(value)
+        items = _fields(value)
+        if items is None and not isinstance(value, (list, tuple, set, frozenset)):
+            return self._text(_leaf(value))
         marker = id(value)
-        if marker in path:
+        if marker in self.path:
             return "<cycle>"
         if depth >= JSON_SAFE_MAX_DEPTH:
             return "<deep>"
-        path.add(marker)
+        self.path.add(marker)
         try:
-            if isinstance(value, dict):
-                return {
-                    (k if isinstance(k, str) else _key(k)): _walk(v, depth + 1, path)
-                    for k, v in list(value.items())
-                }
-            return [_walk(v, depth + 1, path) for v in list(value)]
+            if items is not None:
+                return self._mapping(items, depth)
+            return self._sequence(value, depth)
         finally:
-            path.discard(marker)
-    return _leaf(value)
+            self.path.discard(marker)
+
+    def _room(self) -> int:
+        return max(0, JSON_SAFE_MAX_NODES - self.nodes)
+
+    def _mapping(self, items, depth: int) -> dict:
+        try:
+            pairs = list(_islice(items, self._room() + 1))
+        except Exception:
+            return {TRUNCATED: "<unreadable>"}
+        out = {}
+        for k, v in pairs:
+            key = _key(k)
+            if self._room() <= 0 or self.chars + len(key) >= JSON_SAFE_MAX_CHARS:
+                self._mark(out)
+                break
+            if len(key) > JSON_SAFE_MAX_STRING:
+                # A cut key could lose the segment redaction matches on: the
+                # value is dropped rather than kept under a shortened name.
+                self._mark(out)
+                continue
+            self.chars += len(key)
+            out[key] = self.walk(v, depth + 1)
+        return out
+
+    def _mark(self, out: dict) -> None:
+        if TRUNCATED not in out:
+            self.nodes += 1
+            out[TRUNCATED] = TRUNCATED
+
+    def _sequence(self, value, depth: int) -> list:
+        try:
+            values = list(_islice(value, self._room() + 1))
+        except Exception:
+            return [TRUNCATED]
+        out = []
+        for v in values:
+            if self._room() <= 0 or self.chars >= JSON_SAFE_MAX_CHARS:
+                self.nodes += 1
+                out.append(TRUNCATED)
+                break
+            out.append(self.walk(v, depth + 1))
+        return out
+
+
+def _islice(iterable, n: int):
+    from itertools import islice
+
+    return islice(iterable, n)
+
+
+def _fields(value):
+    """``(key, value)`` pairs of a keyed container, or None for anything else."""
+    from collections.abc import Mapping
+
+    try:
+        if isinstance(value, Mapping):
+            return value.items()
+        if isinstance(value, tuple) and isinstance(getattr(type(value), "_fields", None), tuple):
+            return zip(type(value)._fields, value)
+        if isinstance(value, type):
+            return None
+        import dataclasses
+
+        if dataclasses.is_dataclass(value):
+            return ((f.name, getattr(value, f.name, None)) for f in dataclasses.fields(value))
+        declared = getattr(type(value), "model_fields", None) or getattr(type(value), "__fields__", None)
+        if isinstance(declared, Mapping):
+            return ((name, getattr(value, name, None)) for name in list(declared))
+    except Exception:
+        return None
+    return None
 
 
 def _key(key) -> str:
+    """A key as a plain ``str``, spelled the way a human reads it.
+
+    A str subclass is its own characters (not its ``__str__``). An Enum is its
+    value when that is a string equal to its name (``"password"``), otherwise
+    ``"Cls.NAME=value"`` for a string value and ``"Cls.NAME"`` for any other,
+    so the store's redaction sees both the name and the value as segments.
+    Anything else is ``str(key)``.
+    """
+    import enum
+
     try:
+        if isinstance(key, enum.Enum):
+            label = f"{type(key).__name__}.{key.name}"
+            if isinstance(key.value, str):
+                value = str.__str__(key.value)
+                return value if value.lower() == str(key.name).lower() else f"{label}={value}"
+            return label
+        if isinstance(key, str):
+            return str.__str__(key)
         return str(key)
     except Exception:
-        return _leaf(key)
+        return f"<{type(key).__name__}>"
 
 
 def _leaf(value) -> str:
+    import datetime
+    import decimal
+    import enum
+    import pathlib
+    import uuid
+
     try:
-        return repr(value)[:4000]
+        if isinstance(value, enum.Enum):
+            return f"{type(value).__name__}.{value.name}"
+        if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            return value.isoformat()
+        if isinstance(value, (uuid.UUID, decimal.Decimal, datetime.timedelta, pathlib.PurePath)):
+            return str(value)
+        if isinstance(value, (bytes, bytearray)):
+            return repr(bytes(value[:JSON_SAFE_MAX_STRING]))
+        if isinstance(value, (complex, range)):
+            return repr(value)
+        if isinstance(value, type):
+            return type.__repr__(value)
     except Exception:
-        return f"<unrepresentable {type(value).__name__}>"
+        pass
+    return f"<{type(value).__name__}>"
 
 
 def _encode(batch: list[dict]) -> bytes:
@@ -301,8 +444,18 @@ def _encode(batch: list[dict]) -> bytes:
         return json.dumps({"events": batch}).encode("utf-8")
     except Exception:
         # One event json cannot encode must not cost the others drained with
-        # it: sanitise per event and send them all.
-        return json.dumps({"events": [json_safe(event) for event in batch]}).encode("utf-8")
+        # it: sanitise per event and send them all. Per field, so the copy's
+        # budget never cuts a trace or a message.
+        return json.dumps({"events": [_safe_event(event) for event in batch]}).encode("utf-8")
+
+
+def _safe_event(event) -> dict:
+    if not isinstance(event, dict):
+        return json_safe(event)
+    return {
+        _key(k): v if v is None or isinstance(v, (str, bool, int, float)) else json_safe(v)
+        for k, v in event.items()
+    }
 
 
 def _post(batch: list[dict]) -> bool:

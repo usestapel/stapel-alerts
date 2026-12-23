@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+Patch, security. No migration, no new setting.
+
+- **Fixed: 0.5.0 could send a non-dict mapping's content unredacted.** The capture-time copy treated any `Mapping` that is not a `dict` (`types.MappingProxyType`, Django `request.headers`, `ChainMap`, `UserDict`, `os.environ`-like objects) as a leaf and flattened it to its `repr`, so in reporter mode the secrets inside travelled to the owner, and were stored, as one string that key-name redaction cannot see (0.4.1 failed to encode such a context and sent nothing). Every `Mapping` is now walked, in the copy and in `services.redact`.
+- Fixed: keys are normalised to plain `str`. An Enum key whose value is `"password"` was redacted on the wire but stored in clear in owner mode; an Enum key is now its value when that equals its name, else `Cls.NAME=value` (string value) or `Cls.NAME`, so both name and value are matched.
+- Redaction matching (`services.is_secret_key`): core's exact, case-insensitive rule is applied to the whole key AND to each segment of it, segments split on anything but letters, digits, `_` and `-`; a segment with Django's `HTTP_` META prefix also matches without it. So `('user', 'password')`, `Cls.TOKEN`, `user.password` and `HTTP_AUTHORIZATION` are redacted; `password_hint`, `token_count`, `passwords` still are not.
+- Fixed: a two-item list whose first item is a secret key name (`request.META.items()`, a set of pairs) has its second item redacted.
+- Walked with their field names: dataclasses, namedtuples (were lists without names) and pydantic-shaped models. **Changed:** any other object in a context is its type name (`"<Foo>"`) instead of its `repr`; uuid, Decimal, date/time, timedelta, paths, bytes, classes and Enum values keep a bounded text. Generators and iterators are not consumed.
+- The copy is bounded before it is queued: `transport.JSON_SAFE_MAX_NODES` (2000 values), `JSON_SAFE_MAX_STRING` (2000 characters per string), `JSON_SAFE_MAX_CHARS` (256 000 in all), with a visible `"<truncated>"`; a key too long to keep whole drops its entry rather than being cut.
+
 ## [0.5.0] — 2026-12-23
 
 Minor: delivery moves to the background, a behaviour change. No migration. The stapel-core floor does not move.

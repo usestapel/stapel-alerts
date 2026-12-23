@@ -124,9 +124,15 @@ hides a live bug behind one marked fixed, and that failure is silent.
   Because the store is written outside the caller's transaction, an alert
   raised inside a transaction that later rolls back is kept. The caller's
   `context` is copied at capture time by a walk (`transport.json_safe`):
-  keys become strings, cycles `"<cycle>"`, only LEAF objects become `repr`.
+  every `Mapping` (not only `dict`), dataclasses, namedtuples and
+  pydantic-shaped models are walked with their keys; keys become plain
+  strings (an Enum key as its value, or `Cls.NAME[=value]`), cycles
+  `"<cycle>"`; an unknown object is its type name, never its `repr` (a repr
+  can carry a secret no key points at); the copy is bounded
+  (`JSON_SAFE_MAX_NODES` / `_STRING` / `_CHARS`, `"<truncated>"`).
   Never flatten a container into one string — redaction (`services.redact`,
-  in the store) matches on key names. Redaction is the store's: a reporter
+  in the store) matches on key names, per segment of a stringified key
+  (`services.is_secret_key`). Redaction is the store's: a reporter
   sends the copied context to the owner, which redacts it in `record()`. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures

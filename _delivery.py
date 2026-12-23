@@ -123,21 +123,28 @@ def _get_state() -> _State:
         return _state
 
 
-def _ensure_worker(state: _State) -> None:
-    """Start the worker if it is not running. Caller holds ``state.cv``."""
+def _ensure_worker(state: _State) -> bool:
+    """Start the worker if it is not running; False when no thread can start
+    (interpreter shutdown). Caller holds ``state.cv``."""
     global _atexit_registered
     if state.thread is not None and state.thread.is_alive():
-        return
+        return True
     if state.stop.is_set():
-        return
+        return False
     thread = threading.Thread(
         target=_run, args=(state,), name="stapel-alerts-delivery", daemon=True
     )
+    try:
+        thread.start()
+    except RuntimeError:
+        # "can't create new thread at interpreter shutdown" (3.12+).
+        state.thread = None
+        return False
     state.thread = thread
-    thread.start()
     if not _atexit_registered:
         _atexit_registered = True
         atexit.register(_flush_at_exit)
+    return True
 
 
 def enqueue(payload: dict) -> bool:
@@ -152,7 +159,16 @@ def enqueue(payload: dict) -> bool:
             state.cv.notify_all()
             accepted = True
             warn = None
-        _ensure_worker(state)
+        inline = []
+        if not _ensure_worker(state) and accepted and not state.busy:
+            # No worker can run (interpreter shutdown): nobody would drain
+            # the queue, so what is in it goes now, in this thread, once.
+            inline = list(state.items)
+            state.items.clear()
+    if inline:
+        from .transport import deliver
+
+        deliver(inline, respect_backoff=False)
     if not accepted:
         record_dropped("queue_full", 1)
         if warn is not None:
@@ -279,15 +295,14 @@ def _loop(state: _State) -> None:
 
 
 def _deliver(state: _State, incoming: list[dict]) -> bool:
-    from .transport import deliver, resolve_mode
+    from .transport import deliver
 
-    if resolve_mode() != "owner":
-        return deliver(incoming, respect_backoff=False)
     from django.db import close_old_connections
 
     # This thread's connection outlives any request: CONN_MAX_AGE between
     # batches, and given back as soon as the queue is empty, so an idle
-    # worker holds no backend however long the process lives.
+    # worker holds no backend however long the process lives. A reporter's
+    # worker gets the same treatment: the NOTIFY fallback may open one.
     close_old_connections()
     try:
         return deliver(incoming, respect_backoff=False)
@@ -335,8 +350,7 @@ def flush(timeout: float = 2.0) -> bool:
     with state.cv:
         if not state.items and not state.busy and len(buffer) == 0:
             return _report_failures(state)
-        _ensure_worker(state)
-        if state.thread is None or not state.thread.is_alive():
+        if not _ensure_worker(state):
             return False
         start = state.cycles
         state.force = True
@@ -399,7 +413,11 @@ def stop(timeout: float = 1.0) -> None:
         state.stop.set()
         state.cv.notify_all()
     thread = state.thread
-    if thread is not None and thread is not threading.current_thread():
+    if (
+        thread is not None
+        and thread.ident is not None
+        and thread is not threading.current_thread()
+    ):
         thread.join(timeout)
     with _state_lock():
         if _state is state:
@@ -442,7 +460,8 @@ def _after_fork_in_child() -> None:
     _limiter.after_fork()
 
 
-os.register_at_fork(after_in_child=_after_fork_in_child)
+if hasattr(os, "register_at_fork"):  # POSIX; the pid check covers the rest
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 __all__ = ["enqueue", "flush", "wait_idle", "stop", "queued", "wake", "DROPPED_METRIC"]

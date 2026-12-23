@@ -337,3 +337,47 @@ def test_an_alert_raised_in_a_transaction_that_rolls_back_is_kept(settings):
 
     assert stapel_alerts.flush(2) is True
     assert ErrorEvent.objects.filter(message="raised inside a failing transaction").count() == 1
+
+
+# ── Interpreter shutdown, reporter-mode connections ─────────────────────
+
+
+def test_a_capture_when_no_thread_can_start_is_delivered_inline(settings, monkeypatch):
+    """At interpreter shutdown (3.12+) Thread.start() raises RuntimeError;
+    the first capture then must not sit in a queue nobody will drain."""
+    _reporter(settings)
+    posted = []
+    monkeypatch.setattr(transport, "_post", lambda batch: posted.extend(batch) or True)
+
+    def _no_threads(self):
+        raise RuntimeError("can't create new thread at interpreter shutdown")
+
+    monkeypatch.setattr(threading.Thread, "start", _no_threads)
+
+    assert capture("said while shutting down") is True
+    assert [e["message"] for e in posted] == ["said while shutting down"]
+    assert _delivery.queued() == 0
+
+
+def test_the_reporter_worker_closes_connections_when_idle(settings, monkeypatch):
+    """A reporter's worker can open a database connection too (a NOTIFY
+    fallback through a channel that reads settings from the database); it
+    gives it back when idle, as the owner's does."""
+    import django.db
+
+    _reporter(settings)
+    senders = []
+    monkeypatch.setattr(transport, "_post", lambda batch: senders.append(threading.get_ident()) or True)
+    closed = []
+    real_close_all = django.db.connections.close_all
+
+    def _close_all():
+        closed.append(threading.get_ident())
+        return real_close_all()
+
+    monkeypatch.setattr(django.db.connections, "close_all", _close_all)
+
+    assert capture("reported") is True
+    assert stapel_alerts.flush(2) is True
+    assert senders and senders[0] != threading.get_ident()
+    assert senders[0] in closed

@@ -13,6 +13,7 @@ no-op.
 """
 import pytest
 
+import stapel_alerts
 from stapel_alerts._capture import capture
 
 from .intake_harness import assert_each_stored_once, drain, wire_fixture  # noqa: F401 - fixture
@@ -57,12 +58,18 @@ def test_a_scripted_network_loses_nothing_and_doubles_nothing(wire, script):
         pytest.param("lost", id="replica-stores-then-times-out"),
     ],
 )
-def test_alternating_replicas(wire, n, parity, refusal):
-    """Two replicas behind one URL, round-robin; one of them is broken."""
-    wire.plan = lambda index, body: refusal if index % 2 == parity else "ok"
+def test_alternating_replicas(wire, settings, n, parity, refusal):
+    """Two replicas behind one URL, round-robin; one of them is broken.
+
+    The events are held first and the body bound is the floor, so every
+    attempt is several requests and both replicas are reached whatever the
+    worker's timing."""
+    settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "BATCH_MAX_BYTES": 8192}
+    wire.plan = lambda index, body: "down"
     messages = _capture(n, f"replica-{parity}")
+    assert stapel_alerts.flush(3) is False
+    offset = len(wire.bodies)
+    wire.plan = lambda index, body: refusal if (index - offset) % 2 == parity else "ok"
     drain(rounds=200)
     assert_each_stored_once(messages)
-    if refusal == "lost":
-        # The broken replica did store: the duplicates were answered, not kept.
-        assert "lost" in wire.outcomes
+    assert refusal in wire.outcomes[offset:], wire.outcomes[offset:]

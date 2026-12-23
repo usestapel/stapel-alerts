@@ -86,9 +86,17 @@ def test_a_rate_limit_drops_repeats_of_one_fingerprint(settings):
     assert ErrorEvent.objects.count() == 2
 
 
-def test_what_the_rate_limit_dropped_is_counted_on_the_next_accepted_event(settings):
+def test_what_the_rate_limit_dropped_is_counted_on_the_next_accepted_event(settings, monkeypatch):
     """A limiter may lose detail. It may not lose the fact that it happened
     ten thousand times."""
+    import types
+
+    from stapel_alerts import _capture
+
+    # The limiter's clock, frozen: a loaded machine must not roll the
+    # window over between the captures that should be suppressed.
+    now = {"t": 1000.0}
+    monkeypatch.setattr(_capture, "time", types.SimpleNamespace(monotonic=lambda: now["t"]))
     settings.STAPEL_ALERTS = {
         "SERVICE": "svc-test", "RATE_LIMIT": 1, "RATE_LIMIT_WINDOW_SECONDS": 0.05,
     }
@@ -97,8 +105,7 @@ def test_what_the_rate_limit_dropped_is_counted_on_the_next_accepted_event(setti
     capture(_boom("same"))          # accepted, occurrences=1
     for _ in range(4):
         capture(_boom("same"))      # suppressed
-    import time
-    time.sleep(0.06)                # the window rolls over
+    now["t"] += 0.06                # the window rolls over
     capture(_boom("same"))          # accepted, carrying the 4 it swallowed
     assert flush() is True
 

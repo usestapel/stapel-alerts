@@ -71,8 +71,10 @@ def test_a_multi_word_value_loses_only_its_first_token():
          "spaced-equals", "quotes", "x=-chain", "many-secrets"],
 )
 def test_masking_is_linear_on_adversarial_text(text):
-    # About 50 ms each on a laptop; a quadratic scan of 100 KB takes many
-    # seconds. The bound leaves room for a traced (coverage) CI run.
-    started = time.perf_counter()
+    # At most about 0.2 s of CPU each on a laptop; a quadratic scan of
+    # 100 KB takes many seconds. The bound leaves room for a traced
+    # (coverage) CI run. CPU time of this thread, not wall time, so a loaded
+    # machine does not fail it.
+    started = time.thread_time()
     mask_text(text)
-    assert time.perf_counter() - started < 2.0
+    assert time.thread_time() - started < 2.0

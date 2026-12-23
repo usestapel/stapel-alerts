@@ -42,6 +42,12 @@ def _capture_sized(n: int, size: int, prefix: str = "sized") -> list[str]:
     return messages
 
 
+def _event(message: str, context: dict) -> dict:
+    return transport.wire_event(
+        {"event_id": str(uuid.uuid4()), "message": message, "context": context}
+    )
+
+
 def test_the_default_is_below_common_proxy_limits():
     assert 64_000 <= DEFAULTS["BATCH_MAX_BYTES"] < 1_048_576
 
@@ -88,15 +94,17 @@ def test_an_event_that_fits_the_bound_but_not_the_proxy_is_held_uncut(wire, sett
     settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "FALLBACK_AFTER_MINUTES": 0}
     big = {f"k{i}": "y" * 1_900 for i in range(20)}
     wire.plan = _proxy(20_000)
-    assert capture("big", context=big) is True
-    behind = _capture_sized(5, 100, "behind")
-    assert stapel_alerts.flush(3) is False
+    behind = [f"behind-{i}" for i in range(5)]
+    # One attempt carries them all: how captures split into worker cycles
+    # must not decide whether "big" was ever attempted alone.
+    events = [_event("big", big)] + [_event(m, {"blob": "x" * 100}) for m in behind]
+    assert transport.deliver(events, respect_backoff=False) is False
     assert [e["message"] for e in transport.buffer.peek()] == ["big"]
     assert sorted(m for m in stored_messages()) == sorted(behind)
     assert list(transport.buffer.kept_reasons.values()) == ["413"]
     assert transport.buffer.down_since is None
     wire.plan = lambda index, body: "ok"
-    drain()
+    assert transport.deliver([], respect_backoff=False, force=True) is True
     row = ErrorEvent.objects.get(message="big")
     assert row.context == big, "stored uncut"
 

@@ -203,10 +203,12 @@ def test_a_forced_attempt_does_not_count_toward_parking(settings, monkeypatch, c
     transport.deliver([flaky, _payload("ok-0")], respect_backoff=False)
     state = list(transport.buffer.held[flaky["event_id"]])
     assert state[1] == 1
-    for _ in range(3):
-        transport.deliver([], respect_backoff=False, force=True)
+    for i in range(3):
+        # Beside a stored event: an attempt that measures the event alone.
+        transport.deliver([_payload(f"ok-{i + 1}")], respect_backoff=False, force=True)
     assert transport.buffer.held[flaky["event_id"]] == state
     assert _held() == ["flaky"]
+    assert transport.buffer.down_since is None
 
 
 def test_a_held_event_inside_its_step_is_kept_when_nothing_is_due(settings, monkeypatch, clock):

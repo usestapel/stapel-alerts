@@ -107,6 +107,7 @@ def test_every_error_key_this_module_owns_is_in_the_catalog():
     assert ours == set(STAPEL_ALERTS_ERRORS)
 
 
+@pytest.mark.contract_drift
 @pytest.mark.skipif(
     sys.version_info[:2] != (3, 12),
     reason="contracts are emitted on the pinned 3.12 interpreter only "

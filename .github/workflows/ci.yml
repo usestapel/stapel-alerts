@@ -127,3 +127,65 @@ jobs:
           "
       - name: Import smoke (installed package, from a clean dir)
         run: cd "$RUNNER_TEMP" && python -c "import stapel_alerts; print('release-track import OK')"
+
+  postgres:
+    # Owner mode writes from the delivery worker on its own connection; its
+    # connection lifecycle (closed when idle, no transaction held between
+    # events, fork) is only observable on a real server (pg_stat_activity).
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: alerts
+          POSTGRES_DB: alerts
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      STAPEL_ALERTS_TEST_DB: postgres
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: alerts
+      PGDATABASE: alerts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -e ".[all]" || pip install -e .
+      - name: Install test dependencies
+        run: pip install pytest pytest-django drf-spectacular "stapel-tools>=0.84.0,<1" "psycopg[binary]>=3.1"
+      - name: Tests on PostgreSQL
+        run: pytest tests/ -v
+      - name: The PostgreSQL-only tests ran (exit 5 = none collected)
+        run: pytest tests/ -m postgres -v
+
+  core-floor:
+    # The declared stapel-core floor, read from pyproject.toml. The committed
+    # contract is emitted under the CURRENT core, so the drift gates do not
+    # run here; everything else must hold on the floor.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install with stapel-core at the declared floor
+        run: |
+          floor=$(python -c "import re,tomllib; d=tomllib.load(open('pyproject.toml','rb')); dep=next(x for x in d['project']['dependencies'] if x.startswith('stapel-core')); print(re.search(r'>=([\d.]+)', dep).group(1))")
+          echo "stapel-core floor: $floor"
+          pip install -e ".[all]" "stapel-core==$floor"
+          python -c "import importlib.metadata as m; print('stapel-core', m.version('stapel-core'))"
+      - name: Install test dependencies
+        run: pip install pytest pytest-django drf-spectacular "stapel-tools>=0.84.0,<1"
+      - name: Tests at the floor (contract drift excluded)
+        run: pytest tests/ -m "not contract_drift" -v

@@ -106,7 +106,13 @@ def sent_fallback(monkeypatch):
     return sent
 
 
-def pytest_collection_modifyitems(items):
+def _on_postgres() -> bool:
+    from django.db import connection
+
+    return connection.vendor == "postgresql"
+
+
+def pytest_collection_modifyitems(config, items):
     """Every database test is transactional.
 
     Delivery runs on a background thread with its own database connection
@@ -116,6 +122,16 @@ def pytest_collection_modifyitems(items):
     truncates instead, whichever connection wrote. A test that needs the
     rollback itself says ``django_db(transaction=False)`` and captures nothing.
     """
+    if not _on_postgres():
+        # PostgreSQL-only tests read pg_stat_activity. Deselected, not
+        # skipped, and counted in the summary; the PostgreSQL CI job runs
+        # `pytest -m postgres`, which fails if none were collected.
+        kept = [item for item in items if item.get_closest_marker("postgres") is None]
+        if len(kept) != len(items):
+            config.hook.pytest_deselected(
+                items=[item for item in items if item.get_closest_marker("postgres")]
+            )
+            items[:] = kept
     for item in items:
         marker = item.get_closest_marker("django_db")
         if marker is not None and "transaction" not in marker.kwargs:

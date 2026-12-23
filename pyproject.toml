@@ -84,6 +84,10 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 django_find_project = false
 addopts = "--tb=short -q --import-mode=importlib"
+markers = [
+    "postgres: needs PostgreSQL (STAPEL_ALERTS_TEST_DB=postgres); deselected on SQLite",
+    "contract_drift: compares committed artifacts emitted under the current core; not run on the core-floor job",
+]
 
 [tool.coverage.run]
 omit = [

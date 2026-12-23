@@ -120,7 +120,10 @@ hides a live bug behind one marked fixed, and that failure is silent.
   flag raised (an ERROR logged while delivering files nothing) and, in owner
   mode, `close_old_connections()` around the store; the worker's own
   connection is closed as soon as the queue is empty and when the worker
-  stops, so an idle process holds no backend whatever `CONN_MAX_AGE` says. The retry schedule is
+  stops, so an idle process holds no backend whatever `CONN_MAX_AGE` says.
+  Because the store is written outside the caller's transaction, an alert
+  raised inside a transaction that later rolls back is kept. The caller's
+  `context` is copied (JSON-safe, deep) at capture time. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked
@@ -131,12 +134,13 @@ hides a live bug behind one marked fixed, and that failure is silent.
 - **Ownership is read from what the process serves, not from URLs.**
   `checks.serves_report_endpoint()` walks `ROOT_URLCONF` for `ReportView`;
   a process that serves it and resolves as a reporter under `MODE="auto"` is
-  boot warning `W004` (an error from the next minor). The receiver also logs once when events arrive claiming
+  boot warning `W004` (an error from the next minor); the fix is one line,
+  `STAPEL_ALERTS["MODE"] = "owner"` in that service. The receiver also logs once when events arrive claiming
   its own `SERVICE`. Do not "detect" self-posting by comparing `OWNER_URL`
   with the host's own address.
 - **The alert tables are copies, not CDN claim holders.** `Issue` and
   `ErrorEvent` declare `CDN_EXEMPT_FIELDS` for every column that copies error
-  text, so a ref quoted in a message is not a finding of core's
+  text (not `Issue.note`, which a person writes), so a ref quoted in a message is not a finding of core's
   `cdn_claims_audit`. Inert on cores that predate the audit.
 - **The issue fact is emitted AFTER commit, in its own transaction.** Not in
   the ingest's atomic block, where the rest of the fleet emits. `emit` marks
@@ -158,7 +162,8 @@ hides a live bug behind one marked fixed, and that failure is silent.
 - Consumer tests asserting alert rows need `stapel_alerts.flush()` and
   `django_db(transaction=True)`: delivery runs on a background thread with
   its own database connection, which a rolled-back test transaction cannot
-  contain.
+  contain. A Django `TestCase` (or plain `django_db`) test asserting alert
+  rows breaks: the rows commit outside its rollback and outlive it.
 - `flush()` returns False on timeout or a failed delivery; assert on it.
   `DELIVERY="sync"` is not a test seam.
 

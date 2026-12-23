@@ -9,9 +9,13 @@
 - Owner mode: the delivery worker closes its database connection when its queue is empty and when it stops (no idle backend held for the process's life under `CONN_MAX_AGE`), and holds no transaction between events. Verified on PostgreSQL; CI gains a PostgreSQL job and a stapel-core floor job.
 - Known: a batch re-delivered after a timeout can be stored twice — as before; closed in the next version.
 
+- **Behaviour change, owner mode:** the store is written on the worker's own connection, outside the caller's transaction. An alert raised inside a transaction that later rolls back is now KEPT (before, it was rolled back with the caller's work, or lost).
+- Fixed in review: the caller's `context` is copied (JSON-safe, deep) at capture time instead of queued by reference; an event json cannot encode is sanitised instead of losing the batch drained with it; a late fork repair is done once under a lock.
+- `Issue.note` stays visible to `cdn_claims_audit`: it is human-written, and a ref pasted there is genuinely held.
+
 ### For tests
 
-- Consumer tests asserting alert rows need `stapel_alerts.flush()` and `django_db(transaction=True)`: delivery runs on a background thread with its own database connection.
+- Consumer tests asserting alert rows need `stapel_alerts.flush()` and `django_db(transaction=True)`: delivery runs on a background thread with its own database connection. **Django `TestCase` (and plain `django_db`) tests that assert alert rows break**: the rows commit outside the test's rollback, so they are not visible inside it and they outlive it.
 
 ## [0.4.1] — 2026-11-20
 

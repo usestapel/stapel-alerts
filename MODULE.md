@@ -141,8 +141,11 @@ hides a live bug behind one marked fixed, and that failure is silent.
   `user_id`), because the receiver refuses a batch as a whole. A batch it
   still refuses for its content (400/413) is bisected: the rest is
   delivered, the refused event dropped and counted
-  (`alerts_dropped_total{reason="rejected"}`); never re-buffer such a batch,
-  it would ride along with every later event. The retry schedule is
+  (`alerts_dropped_total{reason="rejected"}`) — only when something was
+  accepted in the same attempt; an owner that refuses everything is
+  unavailable (held, backoff, fallback), never a reason to drop. The
+  receiver parses `NaN` and repairs each event with `wire_event` before
+  validating, so an older reporter's held batch is accepted. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked

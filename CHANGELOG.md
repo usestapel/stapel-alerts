@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.2] — 2026-12-23
 
 Patch. No migration, no new setting.
 
@@ -22,6 +22,7 @@ Patch. No migration, no new setting.
 ### Known limits
 
 - An event the receiver refuses for a reason this version cannot repair holds its batch, and every later event, until `BUFFER_MAX` newer events evict it — as in 0.5.1. The fallback says so (`refuses the batch (HTTP 400)`). Dropping exactly the refused events needs the receiver to name them, which is the next minor.
+- A batch is up to 100 events with no bound on its size in bytes, and it is not split on a 413: a body limit between the reporter and the owner that is smaller than a batch (a proxy's default, for example) holds it the same way. The fallback says `refuses the batch (HTTP 413)`; raise the limit.
 
 ## [0.5.1] — 2026-12-23
 

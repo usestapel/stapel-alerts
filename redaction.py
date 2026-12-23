@@ -20,6 +20,7 @@ Nothing here reads values.
 from __future__ import annotations
 
 import re
+import sys
 
 #: Context strings are cut to this before storage.
 MAX_CONTEXT_VALUE = 2000
@@ -178,12 +179,21 @@ def safe_str(value) -> str:
 def safe_repr(value) -> str:
     """``repr(value)`` with every value under a secret key name masked.
 
-    Rendered like ``repr`` for dicts, lists, tuples, sets and frozensets
-    (their own ``__repr__`` only), exceptions with the default ``__repr__``,
-    str, bytes, numbers, None, stdlib value types (uuid, Decimal, date/time,
-    Enum, paths, ip addresses) and objects with ``object.__repr__`` (type and
-    address only). Any other object is its type name: its own ``repr`` may
-    print anything. A masked string is ``'***'``; a masked int is
+    Walked, and rendered exactly as ``repr`` renders them: dicts, lists,
+    tuples, sets and frozensets (their own ``__repr__`` only),
+    ``OrderedDict``, ``defaultdict``, ``deque``, dict views, exceptions with
+    the default ``__repr__``; str, bytes, numbers, None, stdlib value types
+    (uuid, Decimal, date/time, Enum, paths, ip addresses) and objects with
+    ``object.__repr__`` (type and address) are their ``repr``.
+
+    Any other object (a class, a function, a dataclass, a namedtuple, an
+    object with its own ``__repr__``) is its own ``repr``, as 0.5.2 printed
+    it, with each ``name=value`` and ``'name': value`` in that text whose
+    name is a secret masked (``mask_text``). That is a reading of text, not
+    of structure: a repr that prints a secret in any other form
+    (``<Conn postgres://u:secret@db>``) keeps it.
+
+    A masked string is ``'***'``; a masked int is
     ``normalise.INT_PLACEHOLDER``, which the fingerprint reads exactly as it
     reads the number. Bounded by ``MAX_TEXT`` and ``MAX_REPR_DEPTH``.
     """
@@ -238,19 +248,12 @@ class _Repr:
             self.emit(_builtin_repr(value))
             return
         cls = type(value)
-        container = (
-            (isinstance(value, dict) and cls.__repr__ is dict.__repr__)
-            or (isinstance(value, list) and cls.__repr__ is list.__repr__)
-            or (isinstance(value, tuple) and cls.__repr__ is tuple.__repr__)
-            or (isinstance(value, set) and cls.__repr__ is set.__repr__)
-            or (isinstance(value, frozenset) and cls.__repr__ is frozenset.__repr__)
-            or (isinstance(value, BaseException) and cls.__repr__ is BaseException.__repr__)
-        )
-        if not container:
+        kind = _container_kind(value, cls)
+        if kind is None:
             if cls.__repr__ is object.__repr__:
                 self.emit(object.__repr__(value))
             else:
-                self.emit(f"<{cls.__name__}>")
+                self.emit(self.own_repr(value))
             return
         if id(value) in self.path:
             self.emit("{...}" if isinstance(value, dict) else "[...]")
@@ -260,25 +263,83 @@ class _Repr:
             return
         self.path.add(id(value))
         try:
-            self._container(value, depth)
+            self._container(value, depth, kind)
         finally:
             self.path.discard(id(value))
 
-    def _container(self, value, depth: int) -> None:
+    def own_repr(self, value) -> str:
+        try:
+            text = repr(value)
+        except Exception:
+            return f"<{type(value).__name__}>"
+        if not isinstance(text, str):
+            return f"<{type(value).__name__}>"
+        return mask_text(str.__str__(text)[:MAX_TEXT], self.secret)
+
+    def _mapping(self, items, depth: int) -> None:
         from .transport import _key
 
-        if isinstance(value, dict):
-            self.emit("{")
-            for index, (k, v) in enumerate(list(value.items())):
+        self.emit("{")
+        for index, (k, v) in enumerate(items):
+            if index:
+                self.emit(", ")
+            self.render(k, depth + 1)
+            self.emit(": ")
+            if is_secret_key(_key(k), self.secret):
+                self.masked(v)
+            else:
+                self.render(v, depth + 1)
+        self.emit("}")
+
+    def _container(self, value, depth: int, kind: str) -> None:
+        from .transport import _key
+
+        name = type(value).__name__
+        if kind == "dict":
+            self._mapping(list(value.items()), depth)
+            return
+        if kind == "ordereddict":
+            items = list(value.items())
+            if not items:
+                self.emit(f"{name}()")
+                return
+            self.emit(f"{name}(")
+            if sys.version_info >= (3, 12):
+                self._mapping(items, depth)
+            else:
+                self._items(items, "[", "]", depth)
+            self.emit(")")
+            return
+        if kind == "defaultdict":
+            self.emit(f"{name}(")
+            self.render(value.default_factory, depth + 1)
+            self.emit(", ")
+            self._mapping(list(value.items()), depth)
+            self.emit(")")
+            return
+        if kind == "deque":
+            self.emit(f"{name}(")
+            self._items(list(value), "[", "]", depth)
+            if value.maxlen is not None:
+                self.emit(f", maxlen={value.maxlen}")
+            self.emit(")")
+            return
+        if kind == "values":
+            # A value's key is in the mapping the view reads.
+            self.emit(f"{name}([")
+            for index, (k, v) in enumerate(list(value.mapping.items())):
                 if index:
                     self.emit(", ")
-                self.render(k, depth + 1)
-                self.emit(": ")
                 if is_secret_key(_key(k), self.secret):
                     self.masked(v)
                 else:
                     self.render(v, depth + 1)
-            self.emit("}")
+            self.emit("])")
+            return
+        if kind in ("keys", "items"):
+            self.emit(f"{name}(")
+            self._items(list(value), "[", "]", depth)
+            self.emit(")")
             return
         if isinstance(value, BaseException):
             self.emit(type(value).__name__)
@@ -321,6 +382,94 @@ class _Repr:
         self.emit(close)
 
 
+def _container_kind(value, cls) -> str | None:
+    """Which walked container *value* is, or None: rendered by its own repr."""
+    import collections
+
+    if isinstance(value, collections.OrderedDict):
+        return "ordereddict" if cls.__repr__ is collections.OrderedDict.__repr__ else None
+    if isinstance(value, collections.defaultdict):
+        return "defaultdict" if cls.__repr__ is collections.defaultdict.__repr__ else None
+    if isinstance(value, collections.deque):
+        return "deque" if cls.__repr__ is collections.deque.__repr__ else None
+    for kind, view in _VIEWS:
+        if isinstance(value, view):
+            return kind if cls.__repr__ is view.__repr__ else None
+    for kind, base in (
+        ("dict", dict), ("list", list), ("tuple", tuple), ("set", set),
+        ("frozenset", frozenset), ("exception", BaseException),
+    ):
+        if isinstance(value, base):
+            return kind if cls.__repr__ is base.__repr__ else None
+    return None
+
+
+_VIEWS = (("keys", type({}.keys())), ("values", type({}.values())), ("items", type({}.items())))
+
+#: A name a repr assigns a value to: ``name=`` or a quoted ``'name':``.
+_TEXT_NAME = re.compile(
+    r"""(?:(?<![\w.'"])(?P<name>[A-Za-z_][\w-]*)\s*=(?!=)|(?P<q>['"])(?P<qname>[^'"\\\n]{1,128})(?P=q)\s*:)\s*"""
+)
+_TEXT_INT = re.compile(r"-?\d+")
+
+
+def mask_text(text: str, secret: frozenset | None = None) -> str:
+    """*text* (an object's own repr) with the value after each
+    ``name=`` or ``'name':`` whose name is a secret masked: an int as
+    ``normalise.INT_PLACEHOLDER``, None/True/False kept, anything else
+    ``'***'``. A value runs to the next ``,`` or space outside brackets and
+    quotes, or to the bracket that closes around it; an unclosed quote masks
+    the rest of the text."""
+    from .normalise import INT_PLACEHOLDER
+
+    if secret is None:
+        secret = secret_names()
+    out: list[str] = []
+    pos = 0
+    for match in _TEXT_NAME.finditer(text):
+        if match.start() < pos:
+            continue
+        name = match.group("name") or match.group("qname")
+        if not is_secret_key(name, secret):
+            continue
+        start = match.end()
+        end = _value_end(text, start)
+        value = text[start:end]
+        if not value or value in ("None", "True", "False"):
+            continue
+        out.append(text[pos:start])
+        out.append(INT_PLACEHOLDER if _TEXT_INT.fullmatch(value) else repr(REDACTED))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _value_end(text: str, start: int) -> int:
+    depth = 0
+    quote = ""
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([{<":
+            depth += 1
+        elif char in ")]}>":
+            if not depth:
+                break
+            depth -= 1
+        elif not depth and (char == "," or char.isspace()):
+            break
+        index += 1
+    return index
+
+
 def _builtin_repr(value) -> str:
     """The builtin ``repr`` of a scalar, never a subclass's override."""
     for base in (bool, int, float, complex, str, bytes, bytearray):
@@ -351,6 +500,7 @@ __all__ = [
     "MAX_CONTEXT_VALUE",
     "REDACTED",
     "is_secret_key",
+    "mask_text",
     "redact",
     "safe_repr",
     "safe_str",

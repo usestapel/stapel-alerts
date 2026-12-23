@@ -12,6 +12,49 @@ against a released version to produce the expected values.
 FILENAME = "/srv/app/orders/payments.py"
 
 SOURCE = '''
+import collections
+import dataclasses
+
+
+class PaymentHandler:
+    pass
+
+
+class EmailHandler:
+    pass
+
+
+def on_paid():
+    pass
+
+
+def on_refunded():
+    pass
+
+
+class Response:
+    def __init__(self, status):
+        self.status = status
+
+    def __repr__(self):
+        return f"<Response [{self.status}]>"
+
+
+@dataclasses.dataclass
+class Order:
+    id: int
+    state: str
+
+
+@dataclasses.dataclass
+class Login:
+    user: str
+    password: str
+
+
+Point = collections.namedtuple("Point", "x y")
+
+
 def charge_plain():
     raise ValueError("boom")
 
@@ -186,6 +229,120 @@ def capture_list(capture, logger):
 @case
 def capture_text(capture, logger):
     capture("charge failed")
+
+
+@case
+def log_class_argument_payment(capture, logger):
+    logger.error("handler %s failed", PaymentHandler)
+
+
+@case
+def log_class_argument_email(capture, logger):
+    logger.error("handler %s failed", EmailHandler)
+
+
+@case
+def log_class_argument_repr(capture, logger):
+    logger.error("handler %r failed", PaymentHandler)
+
+
+@case
+def log_function_argument_paid(capture, logger):
+    logger.error("callback %s failed", on_paid)
+
+
+@case
+def log_function_argument_refunded(capture, logger):
+    logger.error("callback %s failed", on_refunded)
+
+
+@case
+def log_method_wrapper_argument(capture, logger):
+    logger.error("callback %s failed", PaymentHandler().__init__)
+
+
+@case
+def log_own_repr_argument(capture, logger):
+    logger.error("upstream %s", Response(500))
+
+
+@case
+def log_dataclass_argument(capture, logger):
+    logger.error("order %s", Order(7, "paid"))
+
+
+@case
+def log_namedtuple_argument(capture, logger):
+    logger.error("at %s", Point(1, 2))
+
+
+@case
+def log_list_of_classes_argument(capture, logger):
+    logger.error("handlers %s", [PaymentHandler, EmailHandler])
+
+
+@case
+def log_ordered_dict_argument(capture, logger):
+    logger.error("payload %s", collections.OrderedDict(order=42))
+
+
+@case
+def log_defaultdict_argument(capture, logger):
+    logger.error("payload %s and %s", collections.defaultdict(int, order=42), 1)
+
+
+@case
+def log_deque_argument(capture, logger):
+    logger.error("queue %s", collections.deque([1, 2]))
+
+
+@case
+def log_dict_keys_argument(capture, logger):
+    logger.error("missing %s", {"order": 1}.keys())
+
+
+@case
+def log_dict_values_argument(capture, logger):
+    logger.error("values %s", {"order": 42}.values())
+
+
+@case
+def log_dict_items_argument(capture, logger):
+    logger.error("items %s", {"order": 42}.items())
+
+
+@case
+def capture_class(capture, logger):
+    capture(PaymentHandler)
+
+
+@case
+def capture_dataclass(capture, logger):
+    capture(Order(7, "paid"))
+
+
+@case
+def capture_class_argument_exception(capture, logger):
+    capture(_caught(lambda: _raise(ValueError("bad", PaymentHandler))))
+
+
+@case
+def capture_dataclass_argument_exception(capture, logger):
+    capture(_caught(lambda: _raise(ValueError(Order(7, "paid")))))
+
+
+@case
+def log_secret_dataclass_argument(capture, logger):
+    logger.error("login %s", Login("bob", "hunter2"))
+
+
+@case
+def log_secret_ordered_dict_argument(capture, logger):
+    logger.error("payload %s", collections.OrderedDict(password="hunter2"))
+
+
+def _raise(exc):
+    raise exc
 '''
 
 

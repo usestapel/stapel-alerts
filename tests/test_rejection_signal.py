@@ -20,7 +20,7 @@ import pytest
 from rest_framework import serializers
 
 import stapel_alerts
-from stapel_alerts import transport, views
+from stapel_alerts import _delivery, transport, views
 from stapel_alerts._capture import capture
 from stapel_alerts.models import ErrorEvent
 from stapel_alerts.serializers import ReportEventSerializer, ReportSerializer
@@ -195,9 +195,16 @@ def test_a_store_failure_is_kept_and_sent_again(wire, monkeypatch):
         return real(**kwargs)
 
     monkeypatch.setattr(views, "record", _record)
+    # Held while nothing answers, so ONE attempt carries all three: the
+    # worker is idle after a flush (no retry timer), and the next flush is
+    # exactly one attempt.
+    wire.plan = lambda index, body: "down"
     for message in ("before", "flaky", "after"):
         assert capture(message) is True
-    assert stapel_alerts.flush(3) is False
+    assert stapel_alerts.flush(10) is False
+    assert _delivery.wait_idle(10)
+    wire.plan = lambda index, body: "ok"
+    assert stapel_alerts.flush(10) is False
     assert [e["message"] for e in transport.buffer.peek()] == ["flaky"]
     drain()
     assert sorted(stored_messages()) == ["after", "before", "flaky"]

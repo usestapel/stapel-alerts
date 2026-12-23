@@ -29,7 +29,7 @@ from django.test import override_settings
 from rest_framework import serializers
 
 import stapel_alerts
-from stapel_alerts import transport, views
+from stapel_alerts import _delivery, transport, views
 from stapel_alerts._capture import capture
 from stapel_alerts.serializers import ReportEventSerializer, ReportSerializer
 
@@ -223,9 +223,16 @@ def test_p2_a_host_refusal_is_kept_beside_stored_events_without_an_outage(
     event is parked after its bounds (test_parking)."""
     settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "FALLBACK_AFTER_MINUTES": 0}
     monkeypatch.setattr(views.ReportView, "request_serializer_class", _PickyReport)
+    # Held first, so one attempt carries all three (see the store-failure
+    # test in test_rejection_signal for why that is deterministic).
+    wire.plan = lambda index, body: "down"
     for message in ("one-0", "two-1", "three-2"):
         assert capture(message) is True
-    assert stapel_alerts.flush(3) is False
+    assert stapel_alerts.flush(10) is False
+    assert _delivery.wait_idle(10)
+    fallbacks.clear()
+    wire.plan = lambda index, body: "ok"
+    assert stapel_alerts.flush(10) is False
     assert sorted(stored_messages()) == ["one-0", "three-2"]
     assert [e["message"] for e in transport.buffer.peek()] == ["two-1"]
     assert transport.buffer.down_since is None

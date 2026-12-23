@@ -223,3 +223,26 @@ def test_each_parked_event_is_named_in_one_digest(wire, settings, monkeypatch, c
     assert len(bodies) == 2, digests
     assert "poison-first" in bodies[0] and "poison-second" not in bodies[0]
     assert "poison-second" in bodies[1] and "poison-first" not in bodies[1]
+
+
+def test_the_retry_state_holds_only_events_still_held(wire, settings, monkeypatch, clock):
+    """Bounded by the buffer: an event delivered or evicted leaves no state."""
+    _bounds(settings, attempts=100, minutes=100)
+    settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "BUFFER_MAX": 3}
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+
+    def _state_is_bounded():
+        live = {e["event_id"] for e in transport.buffer.peek()}
+        assert set(transport.buffer.held) <= live and len(transport.buffer.held) <= 3
+
+    transport.deliver([_payload("poison-0"), _payload("good-0")], respect_backoff=False)
+    assert set(transport.buffer.held) == {e["event_id"] for e in transport.buffer.peek()}
+    for i in range(1, 6):
+        # Newer refused events evict the older ones from the buffer.
+        transport.deliver([_payload(f"poison-{i}"), _payload(f"poison-{i}b"), _payload(f"good-{i}")],
+                          respect_backoff=False)
+        _state_is_bounded()
+    # The host is fixed: everything held is delivered, nothing is left.
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", ReportSerializer)
+    assert transport.deliver([_payload("good-x")], respect_backoff=False) is True
+    assert transport.buffer.held == {}

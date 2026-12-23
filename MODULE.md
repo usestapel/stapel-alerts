@@ -306,7 +306,9 @@ secret, in the reporter (before queueing) and in the store (before writing).
   its own is its type name.
 - **NOT redacted:** values are never read. A secret inside a value under an
   ordinary key (`{"note": "Bearer abc"}`, a URL with a token in its query),
-  inside an exception's own `__str__`, a source line in a traceback, a
+  inside an exception's own `__str__` (an exception class with its own
+  `__str__` is sent as it prints itself: `KeyError({"password": ...})`
+  prints the mapping's repr unmasked), a source line in a traceback, a
   plain-text `message`, `request_path` or `release` travels and is stored
   as it is. An object that is not walked becomes its type name, never its
   repr, so it carries nothing either way.

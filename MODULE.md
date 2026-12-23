@@ -139,11 +139,9 @@ hides a live bug behind one marked fixed, and that failure is silent.
   receiver's `ReportEventSerializer` (`transport.wire_event`: no NUL, lone
   surrogate or non-finite number, non-blank vocabularies, a uuid or no
   `user_id`), because the receiver refuses a batch as a whole. A batch it
-  still refuses for its content (400/413) is bisected: the rest is
-  delivered, the refused event dropped and counted
-  (`alerts_dropped_total{reason="rejected"}`) — only when something was
-  accepted in the same attempt; an owner that refuses everything is
-  unavailable (held, backoff, fallback), never a reason to drop. The
+  still refuses is held whole (backoff, fallback naming the HTTP status);
+  never drop on a refusal — it does not say which event is bad, and an
+  outage or a misconfigured replica refuses healthy events too. The
   receiver parses `NaN` and repairs each event with `wire_event` before
   validating, so an older reporter's held batch is accepted. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an

@@ -160,6 +160,7 @@ DEFAULTS = {
     "RETRY_BACKOFF": [1, 5, 30],
     # Seconds to wait on the owner's HTTP endpoint, per attempt.
     "TIMEOUT_SECONDS": 3.0,
+    "BATCH_MAX_BYTES": 512_000,
     # "async" (default): capture() appends to a bounded queue and returns; one
     # daemon thread per process delivers, in owner and reporter mode alike.
     # "sync": deliver in the caller's thread (one attempt, backoff as state —

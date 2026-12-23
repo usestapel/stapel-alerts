@@ -77,6 +77,8 @@ class _Buffer:
         self.next_attempt_at: float = 0.0
         #: The HTTP status of the last failed attempt; None = nothing answered.
         self.last_status: int | None = None
+        #: A request body limit learned from a 413 (bytes); 0 = none seen.
+        self.max_bytes: int = 0
 
     def push(self, payload: dict, maximum: int) -> int:
         """Append; return how many of the oldest were dropped to fit."""
@@ -121,6 +123,7 @@ class _Buffer:
             self.failures = 0
             self.next_attempt_at = 0.0
             self.last_status = None
+            self.max_bytes = 0
 
     def after_fork(self) -> None:
         """A forked child: a fresh lock, and none of the parent's backlog."""
@@ -242,15 +245,96 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
     """
     sent = 0
     kept: list[dict] = []
+    limit = _batch_limit()
     while sent < len(batch):
-        chunk = batch[sent:sent + chunk_size]
+        count, chunk = _next_chunk(batch, sent, chunk_size, limit)
         answer = _post(chunk)
         if not answer:
+            if buffer.last_status == 413 and limit > MIN_BATCH_BYTES:
+                # A body limit between us and the store: halve, remember it
+                # for this process, and send the same events again, smaller.
+                limit = max(MIN_BATCH_BYTES, min(limit, _body_bytes(chunk)) // 2)
+                buffer.max_bytes = limit
+                continue
             return kept + batch[sent:]
         if isinstance(answer, _Answer):
-            kept += _settle(chunk, answer)
-        sent += len(chunk)
+            kept += _settle(batch[sent:sent + count], answer)
+        sent += count
     return kept
+
+
+#: The smallest body a 413 halves the limit to. A request this small that is
+#: still refused with 413 is held like any other refusal.
+MIN_BATCH_BYTES = 8192
+_BODY_OVERHEAD = len(b'{"events": []}')
+_SEPARATOR = len(b", ")
+
+
+def _batch_limit() -> int:
+    from .conf import alerts_settings
+
+    configured = max(MIN_BATCH_BYTES, int(alerts_settings.BATCH_MAX_BYTES or 0))
+    learned = buffer.max_bytes
+    return min(configured, learned) if learned else configured
+
+
+def _event_bytes(event: dict) -> int:
+    try:
+        return len(json.dumps(event, allow_nan=False).encode("utf-8"))
+    except Exception:
+        return len(json.dumps(_safe_event(event), allow_nan=False).encode("utf-8"))
+
+
+def _body_bytes(chunk: list[dict]) -> int:
+    return _BODY_OVERHEAD + sum(_event_bytes(e) for e in chunk) + _SEPARATOR * max(0, len(chunk) - 1)
+
+
+def _next_chunk(batch: list[dict], start: int, chunk_size: int, limit: int):
+    """``(count, events)``: the events from *start* whose body fits *limit*
+    bytes, at most *chunk_size* of them, at least one. An event that does
+    not fit alone is sent as its ``fit_event`` copy."""
+    events: list[dict] = []
+    size = _BODY_OVERHEAD
+    for event in batch[start:start + chunk_size]:
+        cost = _event_bytes(event) + (_SEPARATOR if events else 0)
+        if events and size + cost > limit:
+            break
+        if not events and size + cost > limit:
+            return 1, [fit_event(event, limit - _BODY_OVERHEAD)]
+        events.append(event)
+        size += cost
+    return len(events), events
+
+
+def fit_event(event: dict, limit: int) -> dict:
+    """A copy of *event* whose encoding is at most *limit* bytes, if it can be.
+
+    The rule, in order, each step only while the event is still too big:
+    the trace is cut to what the store keeps of it (``services.MAX_TRACE``,
+    so nothing stored changes); the context is walked again under a halving
+    character budget (keys, redaction and ``"<truncated>"`` markers kept);
+    then the trace and the message are halved, head kept, marked
+    ``"<truncated>"``. The ``event_id`` is untouched, so a re-delivery of the
+    cut copy is still the same event. Never drops the event: what is left
+    after the last step is sent as it is.
+    """
+    from .services import MAX_TRACE
+
+    if _event_bytes(event) <= limit:
+        return event
+    event = dict(event)
+    if len(event.get("trace") or "") > MAX_TRACE:
+        event["trace"] = event["trace"][:MAX_TRACE]
+    budget = JSON_SAFE_MAX_CHARS
+    context = event.get("context") or {}
+    while _event_bytes(event) > limit and budget > 64 and context:
+        budget //= 2
+        event["context"] = json_safe(context, max_chars=budget)
+    for field in ("trace", "message"):
+        while _event_bytes(event) > limit and len(event.get(field) or "") > 256:
+            text = event[field]
+            event[field] = text[: len(text) // 2] + TRUNCATED
+    return event
 
 
 def _settle(chunk: list[dict], answer: "_Answer") -> list[dict]:
@@ -407,7 +491,7 @@ def finite(number: float):
     return "Infinity" if number > 0 else "-Infinity"
 
 
-def json_safe(value):
+def json_safe(value, *, max_chars: int | None = None):
     """A JSON-encodable, bounded deep copy of *value*, walked, never flattened.
 
     Walked (keys kept): every ``collections.abc.Mapping`` (dict, mapping
@@ -422,22 +506,23 @@ def json_safe(value):
     name only (``"<Foo>"``), because its ``repr`` can carry a secret no key
     name points at. Iterators and generators are leaves and are not consumed.
 
-    Bounded by ``JSON_SAFE_MAX_NODES`` / ``_STRING`` / ``_CHARS`` with a
-    visible ``"<truncated>"``. Keys survive, which is what lets the store
-    redact by key name. Never raises.
+    Bounded by ``JSON_SAFE_MAX_NODES`` / ``_STRING`` / ``_CHARS`` (or
+    *max_chars*, when smaller) with a visible ``"<truncated>"``. Keys
+    survive, which is what lets the store redact by key name. Never raises.
     """
-    return _Walker().walk(value, 0)
+    return _Walker(max_chars).walk(value, 0)
 
 
 class _Walker:
-    def __init__(self) -> None:
+    def __init__(self, max_chars: int | None = None) -> None:
         self.nodes = 0
         self.chars = 0
+        self.max_chars = JSON_SAFE_MAX_CHARS if max_chars is None else min(max_chars, JSON_SAFE_MAX_CHARS)
         self.path: set[int] = set()
 
     def _text(self, text: str) -> str:
         text = clean_text(text)
-        room = max(0, min(JSON_SAFE_MAX_STRING, JSON_SAFE_MAX_CHARS - self.chars))
+        room = max(0, min(JSON_SAFE_MAX_STRING, self.max_chars - self.chars))
         if len(text) > room:
             text = text[:room] + TRUNCATED
         self.chars += len(text)
@@ -480,7 +565,7 @@ class _Walker:
         out = {}
         for k, v in pairs:
             key = clean_text(_key(k))
-            if self._room() <= 0 or self.chars + len(key) >= JSON_SAFE_MAX_CHARS:
+            if self._room() <= 0 or self.chars + len(key) >= self.max_chars:
                 self._mark(out)
                 break
             if len(key) > JSON_SAFE_MAX_STRING:
@@ -504,7 +589,7 @@ class _Walker:
             return [TRUNCATED]
         out = []
         for v in values:
-            if self._room() <= 0 or self.chars >= JSON_SAFE_MAX_CHARS:
+            if self._room() <= 0 or self.chars >= self.max_chars:
                 self.nodes += 1
                 out.append(TRUNCATED)
                 break

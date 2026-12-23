@@ -168,8 +168,12 @@ def record(
     occurrences = clamp_occurrences(occurrences)
 
     event_id = _as_uuid(event_id)
-    if event_id is not None and not _claim(source or service, event_id):
-        return DUPLICATE
+    claim = None
+    if event_id is not None:
+        claim = _claim(source or service, event_id)
+        if claim is None:
+            _forward_unforwarded(source or service, event_id)
+            return DUPLICATE
 
     frames = norm.normalise_trace(trace) if trace else [norm.normalise_line(message)]
     fingerprint = norm.fingerprint(
@@ -246,8 +250,10 @@ def record(
         occurrences=occurrences,
     )
 
+    if claim is not None:
+        ReceivedEvent.objects.filter(pk=claim).update(error_event_id=event.pk)
     _cap_events(issue, int(alerts_settings.EVENTS_PER_ISSUE))
-    _after_record(issue, event, created=created, regressed=regressed)
+    _after_record(issue, event, created=created, regressed=regressed, claim=claim)
     return event
 
 
@@ -289,20 +295,58 @@ def _as_uuid(value):
         return None
 
 
-def _claim(source: str, event_id) -> bool:
-    """Write the ledger row for ``(source, event_id)``; False if it exists.
+def _source(source: str) -> str:
+    return bounds.fit(ReceivedEvent, "source", source or "unknown")
+
+
+def _claim(source: str, event_id):
+    """Write the ledger row for ``(source, event_id)``; its pk, or None if
+    the key exists.
 
     In a savepoint, so a duplicate leaves the caller's transaction usable.
     """
     try:
         with transaction.atomic():
-            ReceivedEvent.objects.create(
-                source=bounds.fit(ReceivedEvent, "source", source or "unknown"),
-                event_id=event_id,
-            )
+            return ReceivedEvent.objects.create(source=_source(source), event_id=event_id).pk
     except IntegrityError:
-        return False
-    return True
+        return None
+
+
+def _forward_unforwarded(source: str, event_id) -> None:
+    """A duplicate of a key whose Sentry forward never ran (the process died
+    between the commit and the post-commit hook): forward it now, after
+    this transaction commits. At least once: two concurrent duplicates may
+    both forward."""
+    row = (
+        ReceivedEvent.objects.filter(
+            source=_source(source), event_id=event_id, forwarded_at__isnull=True
+        )
+        .exclude(error_event_id=None)
+        .values_list("pk", "error_event_id")
+        .first()
+    )
+    if row is None:
+        return
+    claim, event_pk = row
+    event = ErrorEvent.objects.select_related("issue").filter(pk=event_pk).first()
+    if event is None:
+        ReceivedEvent.objects.filter(pk=claim).update(forwarded_at=timezone.now())
+        return
+
+    def _run():
+        _export_to_sentry(event.issue, event)
+        _mark_forwarded(claim)
+
+    transaction.on_commit(_run)
+
+
+def _mark_forwarded(claim) -> None:
+    if claim is None:
+        return
+    try:
+        ReceivedEvent.objects.filter(pk=claim).update(forwarded_at=timezone.now())
+    except Exception:
+        logger.warning("alerts: marking the Sentry forward failed", exc_info=True)
 
 
 def _create_issue(*, fingerprint: str, **fields) -> tuple[Issue, bool]:
@@ -369,14 +413,19 @@ def _export_to_sentry(issue: Issue, event: ErrorEvent) -> None:
         logger.warning("alerts: the Sentry forward failed", exc_info=True)
 
 
-def _after_record(issue: Issue, event: ErrorEvent, *, created: bool, regressed: bool) -> None:
+def _after_record(
+    issue: Issue, event: ErrorEvent, *, created: bool, regressed: bool, claim=None
+) -> None:
     """The Sentry forward, metrics, notifications and the comm fact, after
-    commit: no network I/O runs under the issue lock."""
+    commit: no network I/O runs under the issue lock. The forward is marked
+    on the ledger row (*claim*) once it ran, so a re-delivery after a lost
+    hook forwards it (``_forward_unforwarded``)."""
     from .metrics import observe_event
     from .notify import notify_issue
 
     def _run():
         _export_to_sentry(issue, event)
+        _mark_forwarded(claim)
         try:
             observe_event(issue, created=created)
             notify_issue(issue, event, created=created, regressed=regressed)

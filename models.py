@@ -314,6 +314,12 @@ class ReceivedEvent(models.Model):
     source = models.CharField(max_length=64)
     event_id = models.UUIDField()
     received_at = models.DateTimeField(default=timezone.now, db_index=True)
+    #: The ``ErrorEvent`` this key stored (no foreign key: the cap and
+    #: retention delete event rows while the key is still remembered).
+    error_event_id = models.UUIDField(null=True, blank=True)
+    #: When the post-commit Sentry forward ran; None = not yet, and a
+    #: re-delivery of the key forwards it.
+    forwarded_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "alerts_received_event"

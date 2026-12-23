@@ -127,7 +127,10 @@ hides a live bug behind one marked fixed, and that failure is silent.
   `services.DUPLICATE` for a key it holds. The source is who minted the id:
   the service the key authenticates (`ReportView`), the owner's own
   `SERVICE` (in-process), the body's `service` for a staff replay — never
-  the body's claim under a key. The issue row is locked for the update
+  the body's claim under a key. The ledger row also records the event it
+  stored and when the post-commit Sentry forward ran (`forwarded_at`): a
+  duplicate of a key whose forward never ran (the process died after the
+  commit) forwards it, so the forward is at least once. The issue row is locked for the update
   (`select_for_update`), and a concurrent create of one fingerprint updates
   the winner's row. Do not dedupe by reading first: the unique index is the
   lock.

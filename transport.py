@@ -79,6 +79,18 @@ class _Buffer:
         self.last_status: int | None = None
         #: A request body limit learned from a 413 (bytes); 0 = none seen.
         self.max_bytes: int = 0
+        #: Delivered requests since the limit was last learned or grown.
+        self.ok_streak: int = 0
+        #: Why the last attempt kept events, when its HTTP status alone does
+        #: not say it (a 207 that refused every event, events held for retry
+        #: or for their size). None = the status says it.
+        self.last_cause: str | None = None
+        #: Events the receiver refused for good, not yet in a digest.
+        self.refused_pending: int = 0
+        self.refused_reasons: dict[str, int] = {}
+        self.refused_recent: deque = deque(maxlen=10)
+        #: When the last digest of refused events was sent (monotonic).
+        self.last_refused_digest: float = 0.0
 
     def push(self, payload: dict, maximum: int) -> int:
         """Append; return how many of the oldest were dropped to fit."""
@@ -124,6 +136,12 @@ class _Buffer:
             self.next_attempt_at = 0.0
             self.last_status = None
             self.max_bytes = 0
+            self.ok_streak = 0
+            self.last_cause = None
+            self.refused_pending = 0
+            self.refused_reasons = {}
+            self.refused_recent.clear()
+            self.last_refused_digest = 0.0
 
     def after_fork(self) -> None:
         """A forked child: a fresh lock, and none of the parent's backlog."""
@@ -221,44 +239,76 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
         undelivered = _send(batch, MAX_BATCH)
         if not undelivered:
             _mark_up()
-            return True
-
-        for item in undelivered:
-            buffer.push(item, maximum)
-        _mark_down()
-        _schedule_retry()
-    _maybe_fallback()
-    return False
+            delivered = True
+        else:
+            for item in undelivered:
+                buffer.push(item, maximum)
+            _mark_down()
+            _schedule_retry()
+            delivered = False
+    _maybe_digest_refused()
+    if not delivered:
+        _maybe_fallback()
+    return delivered
 
 
 def _send(batch: list[dict], chunk_size: int) -> list[dict]:
     """POST *batch* in chunks; return what is still undelivered, in order.
 
-    The first failed chunk stops the attempt: it and everything after it are
-    held, whatever the failure. A refusal of the request (any 4xx) is no
-    proof of which event is bad — an outage that starts or ends mid-attempt,
-    or one misconfigured replica, refuses healthy events too — so nothing is
-    dropped on one. Only an answer that NAMES events is acted on per event:
-    the ``refused_events`` of a 2xx are dropped (``_drop_refused``), its
-    ``retry_events`` kept; a receiver that names none (0.5.2 and older) has
-    delivered the whole chunk.
+    A refusal of the request as a whole (any 4xx or 5xx, no answer, a 2xx
+    that is not a readable 202/207) stops the attempt: that chunk and
+    everything after it are held. It is no proof of which event is bad: an
+    outage that starts or ends mid-attempt, or one misconfigured replica,
+    refuses healthy events too.
+
+    A 413 is a body limit between us and the store: a request of several
+    events is halved (``_shrink``) and sent again; an event refused alone
+    for its size is held and the attempt goes on without it, uncut (the
+    limit may be a proxy reload). A body at ``MIN_BATCH_BYTES`` refused with
+    413 is a refusal of everything.
+
+    An addressed answer (207) is settled per event (``_settle``).
     """
     sent = 0
     kept: list[dict] = []
-    limit = _batch_limit()
+    buffer.last_cause = None
+    held_for_size = 0
     while sent < len(batch):
+        limit = _batch_limit()
         count, chunk = _next_chunk(batch, sent, chunk_size, limit)
         answer = _post(chunk)
         if not answer:
-            if buffer.last_status == 413 and limit > MIN_BATCH_BYTES:
-                # A body limit between us and the store: halve, remember it
-                # for this process, and send the same events again, smaller.
-                limit = max(MIN_BATCH_BYTES, min(limit, _body_bytes(chunk)) // 2)
-                buffer.max_bytes = limit
+            body = _body_bytes(chunk)
+            if buffer.last_status == 413 and body > MIN_BATCH_BYTES:
+                buffer.ok_streak = 0
+                if count > 1:
+                    _shrink(limit, body)
+                    continue
+                kept.append(batch[sent])
+                sent += 1
+                held_for_size += 1
+                buffer.last_cause = (
+                    f"a body limit in front of the alert store refuses {held_for_size} "
+                    "event(s) sent alone (HTTP 413); they are held, uncut: raise the "
+                    "proxy's limit, or lower BATCH_MAX_BYTES to it"
+                )
                 continue
+            buffer.last_cause = None
             return kept + batch[sent:]
+        _delivered_request()
         if isinstance(answer, _Answer):
-            kept += _settle(batch[sent:sent + count], answer)
+            settled = _settle(batch[sent:sent + count], answer)
+            if settled is None:
+                buffer.last_status = 207
+                buffer.last_cause = (
+                    "the alert store refuses every event of a batch by id (HTTP 207); "
+                    "held: a refusal of all of them says how the store is configured, "
+                    "not that the events are bad"
+                )
+                return kept + batch[sent:]
+            if settled:
+                buffer.last_cause = _retry_cause(answer, settled)
+            kept += settled
         sent += count
     return kept
 
@@ -266,16 +316,47 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
 #: The smallest body a 413 halves the limit to. A request this small that is
 #: still refused with 413 is held like any other refusal.
 MIN_BATCH_BYTES = 8192
+#: Delivered requests after which a limit learned from a 413 doubles again,
+#: back up to ``BATCH_MAX_BYTES`` (where it is forgotten).
+RECOVER_AFTER = 8
 _BODY_OVERHEAD = len(b'{"events": []}')
 _SEPARATOR = len(b", ")
 
 
-def _batch_limit() -> int:
+def _configured_limit() -> int:
     from .conf import alerts_settings
 
-    configured = max(MIN_BATCH_BYTES, int(alerts_settings.BATCH_MAX_BYTES or 0))
+    return max(MIN_BATCH_BYTES, int(alerts_settings.BATCH_MAX_BYTES or 0))
+
+
+def _batch_limit() -> int:
+    configured = _configured_limit()
     learned = buffer.max_bytes
     return min(configured, learned) if learned else configured
+
+
+def _shrink(limit: int, body: int) -> None:
+    """A request of *body* bytes got a 413: halve the limit, not below the floor."""
+    buffer.max_bytes = max(MIN_BATCH_BYTES, min(limit, body) // 2)
+    buffer.ok_streak = 0
+
+
+def _delivered_request() -> None:
+    """A request was answered with a 2xx: a learned limit grows back.
+
+    Multiplicative: after ``RECOVER_AFTER`` delivered requests the limit
+    doubles, and once it reaches ``BATCH_MAX_BYTES`` it is forgotten. A
+    proxy that still has the limit answers 413 again and the limit halves
+    again; nothing is dropped either way.
+    """
+    if not buffer.max_bytes:
+        return
+    buffer.ok_streak += 1
+    if buffer.ok_streak < RECOVER_AFTER:
+        return
+    buffer.ok_streak = 0
+    grown = buffer.max_bytes * 2
+    buffer.max_bytes = 0 if grown >= _configured_limit() else grown
 
 
 def _event_bytes(event: dict) -> int:
@@ -291,8 +372,13 @@ def _body_bytes(chunk: list[dict]) -> int:
 
 def _next_chunk(batch: list[dict], start: int, chunk_size: int, limit: int):
     """``(count, events)``: the events from *start* whose body fits *limit*
-    bytes, at most *chunk_size* of them, at least one. An event that does
-    not fit alone is sent as its ``fit_event`` copy."""
+    bytes, at most *chunk_size* of them, at least one.
+
+    An event that does not fit *limit* alone goes alone, uncut, as long as it
+    fits ``BATCH_MAX_BYTES``: a limit learned from a 413 may be temporary and
+    never costs an event its data. Only an event bigger than
+    ``BATCH_MAX_BYTES`` itself is sent as its ``fit_event`` copy, cut to that.
+    """
     events: list[dict] = []
     size = _BODY_OVERHEAD
     for event in batch[start:start + chunk_size]:
@@ -300,23 +386,35 @@ def _next_chunk(batch: list[dict], start: int, chunk_size: int, limit: int):
         if events and size + cost > limit:
             break
         if not events and size + cost > limit:
-            return 1, [fit_event(event, limit - _BODY_OVERHEAD)]
+            configured = _configured_limit()
+            if size + cost > configured:
+                return 1, [fit_event(event, configured - _BODY_OVERHEAD)]
+            return 1, [event]
         events.append(event)
         size += cost
     return len(events), events
 
 
+#: The fields ``fit_event`` halves, in order, after the trace and the
+#: message got their first pass.
+_LAST_RESORT_FIELDS = ("trace", "message", "request_path")
+#: ``fit_event`` halves a text no shorter than this.
+_FIT_FLOOR_CHARS = 32
+
+
 def fit_event(event: dict, limit: int) -> dict:
-    """A copy of *event* whose encoding is at most *limit* bytes, if it can be.
+    """A copy of *event* whose encoding is at most *limit* bytes.
 
     The rule, in order, each step only while the event is still too big:
     the trace is cut to what the store keeps of it (``services.MAX_TRACE``,
     so nothing stored changes); the context is walked again under a halving
     character budget (keys, redaction and ``"<truncated>"`` markers kept);
-    then the trace and the message are halved, head kept, marked
-    ``"<truncated>"``. The ``event_id`` is untouched, so a re-delivery of the
-    cut copy is still the same event. Never drops the event: what is left
-    after the last step is sent as it is.
+    the trace and the message are halved down to 256 characters, head kept,
+    marked ``"<truncated>"``; then the trace, the message and the
+    ``request_path`` down to 32; then the context is one marker. The
+    ``event_id`` is untouched, so a re-delivery of the cut copy is still the
+    same event. Every other text field is bounded at capture
+    (``wire_event``), so any event fits ``MIN_BATCH_BYTES`` after this.
     """
     from .services import MAX_TRACE
 
@@ -330,65 +428,111 @@ def fit_event(event: dict, limit: int) -> dict:
     while _event_bytes(event) > limit and budget > 64 and context:
         budget //= 2
         event["context"] = json_safe(context, max_chars=budget)
-    for field in ("trace", "message"):
-        while _event_bytes(event) > limit and len(event.get(field) or "") > 256:
-            text = event[field]
-            event[field] = text[: len(text) // 2] + TRUNCATED
+    for floor, fields in ((256, ("trace", "message")), (_FIT_FLOOR_CHARS, _LAST_RESORT_FIELDS)):
+        for field in fields:
+            while _event_bytes(event) > limit and len(event.get(field) or "") > floor:
+                text = event[field]
+                event[field] = text[: len(text) // 2] + TRUNCATED
+    if _event_bytes(event) > limit and context:
+        event["context"] = {TRUNCATED: TRUNCATED}
     return event
 
 
-def _settle(chunk: list[dict], answer: "_Answer") -> list[dict]:
+#: The reasons a receiver may refuse an event FOR GOOD. A closed list, and
+#: each reason is checked by the library's own code on the event alone, never
+#: by a host's serializer or settings. A refusal for any other reason is kept
+#: and sent again.
+FINAL_REASONS = frozenset({"invalid"})
+
+
+def _settle(chunk: list[dict], answer: "_Answer") -> list[dict] | None:
     """Apply an addressed answer to the chunk it answers; return what to keep.
 
+    An event is dropped only when the answer refuses it with a reason in
+    ``FINAL_REASONS`` AND some other event of the same chunk was disposed of
+    (stored, grouped, ignored, a duplicate). None — hold the chunk whole —
+    when the answer names every event: a receiver that takes nothing from a
+    healthy reporter is telling how it is configured, not which event is bad.
     Only ids that are in *chunk* count: an answer cannot drop anything else.
     """
-    refused = {}
+    final = {}
     kept = []
+    disposed = 0
     for event in chunk:
         event_id = event.get("event_id")
         if event_id and event_id in answer.refused:
-            refused[event_id] = answer.refused[event_id]
+            reason = answer.refused[event_id]
+            if reason in FINAL_REASONS:
+                final[event_id] = (reason, event)
+            else:
+                kept.append(event)
         elif event_id and event_id in answer.retry:
             kept.append(event)
-    if refused:
-        _drop_refused(refused)
+        else:
+            disposed += 1
+    if final and not disposed:
+        return None
+    if final:
+        _drop_refused(final)
     return kept
 
 
+def _retry_cause(answer: "_Answer", kept: list[dict]) -> str:
+    reasons: dict[str, int] = {}
+    for event in kept:
+        event_id = event.get("event_id")
+        reason = answer.retry.get(event_id) or answer.refused.get(event_id) or "unknown"
+        reasons[reason] = reasons.get(reason, 0) + 1
+    named = ", ".join(f"{r}: {n}" for r, n in sorted(reasons.items()))
+    return f"the alert store did not store {len(kept)} event(s) ({named}); held for retry"
+
+
 class _Answer:
-    """What a 2xx said about individual events, by ``event_id``."""
+    """What a 207 said about individual events, by ``event_id`` → reason."""
 
     __slots__ = ("refused", "retry")
 
-    def __init__(self, refused: dict | None = None, retry: set | None = None):
+    def __init__(self, refused: dict | None = None, retry: dict | set | None = None):
         self.refused = refused or {}
-        self.retry = retry or set()
+        retry = retry or {}
+        self.retry = retry if isinstance(retry, dict) else {r: "unknown" for r in retry}
 
 
-def _read_answer(response) -> _Answer:
-    """The addressed part of a 2xx body; empty for any body that has none.
+_ANSWER_LISTS = ("refused_events", "retry_events")
 
-    A 0.5.2 receiver answers ``{accepted, ignored, unstorable}``: nothing is
-    named, so nothing is dropped and the chunk is delivered.
+
+def _read_answer(status: int, response) -> "_Answer | None":
+    """What a 2xx answer means for the chunk; None = hold the chunk whole.
+
+    ``202`` — every event was disposed of, in every receiver version (0.5.2
+    answers ``{accepted, ignored, unstorable}``): delivered, whatever its
+    body says or whether it can be read at all. ``207`` — some events carry
+    an outcome; only a body that reads whole, with both lists, every entry an
+    object with an ``event_id``, is acted on. Anything else (a cut body, a
+    proxy's page, a list missing, a status no receiver answers) is no
+    evidence that anything was stored, and re-sending is safe: the ledger
+    makes a second arrival a duplicate.
     """
+    if status == 202:
+        return _Answer()
+    if status != 207:
+        return None
     try:
-        body = json.loads(response.read() or b"{}")
+        body = json.loads(response.read())
     except Exception:
-        return _Answer()
+        return None
     if not isinstance(body, dict):
-        return _Answer()
-
-    def _named(key):
+        return None
+    named: dict[str, dict] = {key: {} for key in _ANSWER_LISTS}
+    for key in _ANSWER_LISTS:
         entries = body.get(key)
         if not isinstance(entries, list):
-            return {}
-        named = {}
+            return None
         for entry in entries:
-            if isinstance(entry, dict) and entry.get("event_id"):
-                named[str(entry["event_id"])] = str(entry.get("reason") or "unknown")
-        return named
-
-    return _Answer(refused=_named("refused_events"), retry=set(_named("retry_events")))
+            if not isinstance(entry, dict) or not entry.get("event_id"):
+                return None
+            named[key][str(entry["event_id"])] = str(entry.get("reason") or "unknown")
+    return _Answer(refused=named["refused_events"], retry=named["retry_events"])
 
 
 #: Seconds between two WARNINGs about refused events; the count is carried.
@@ -397,14 +541,18 @@ _refusal_warning = {"at": None, "count": 0, "reasons": {}}
 
 
 def _drop_refused(refused: dict) -> None:
-    """Count events the receiver refused by name, and warn, throttled."""
+    """Count events the receiver refused for good, warn (throttled), and keep
+    them for the next digest (``_maybe_digest_refused``)."""
     from ._delivery import record_dropped
 
     by_reason: dict[str, int] = {}
-    for reason in refused.values():
+    for reason, event in refused.values():
         by_reason[reason] = by_reason.get(reason, 0) + 1
+        buffer.refused_recent.append(event)
     for reason, count in by_reason.items():
         record_dropped(f"refused_{reason}", count)
+        buffer.refused_reasons[reason] = buffer.refused_reasons.get(reason, 0) + count
+    buffer.refused_pending += len(refused)
 
     state = _refusal_warning
     state["count"] += len(refused)
@@ -420,6 +568,39 @@ def _drop_refused(refused: dict) -> None:
         ", ".join(f"{r}: {n}" for r, n in sorted(state["reasons"].items())),
     )
     state.update(at=now, count=0, reasons={})
+
+
+def _maybe_digest_refused() -> None:
+    """Send the events dropped on a refusal to the NOTIFY seam.
+
+    A drop is final, so it is loud even while the owner is up: the first one
+    at once, later ones at most once per ``FALLBACK_AFTER_MINUTES`` with the
+    count carried.
+    """
+    from .conf import alerts_settings
+    from .fallback import notify
+
+    if not buffer.refused_pending:
+        return
+    now = time.monotonic()
+    every = float(alerts_settings.FALLBACK_AFTER_MINUTES) * 60
+    if buffer.last_refused_digest and now - buffer.last_refused_digest < every:
+        return
+    service = alerts_settings.SERVICE or "a service"
+    reasons = ", ".join(f"{r}: {n}" for r, n in sorted(buffer.refused_reasons.items()))
+    subject = (
+        f"alerts: {service}: the alert store refused {buffer.refused_pending} event(s) "
+        f"for good ({reasons}); they were dropped"
+    )
+    notify(subject, "\n".join([subject, ""] + [_digest_line(e) for e in buffer.refused_recent]))
+    buffer.last_refused_digest = now
+    buffer.refused_pending = 0
+    buffer.refused_reasons = {}
+    buffer.refused_recent.clear()
+
+
+def _digest_line(item: dict) -> str:
+    return f"[{item.get('level')}] {item.get('service')}: {(item.get('message') or '')[:200]}"
 
 
 def hold(payloads: list[dict]) -> None:
@@ -725,13 +906,40 @@ _TEXT_FIELDS = (
 _VOCABULARY_DEFAULTS = {"level": "error", "kind": "manual", "environment": "production"}
 
 
+def _issue():
+    from .models import Issue
+
+    return Issue
+
+
+def _event_model():
+    from .models import ErrorEvent
+
+    return ErrorEvent
+
+
+#: Wire field -> (model, column) whose ``max_length`` bounds it.
+_COLUMNS = {
+    "service": (_issue, "service"),
+    "exc_class": (_issue, "exception_class"),
+    "environment": (_issue, "environment"),
+    "level": (_issue, "level"),
+    "kind": (_issue, "kind"),
+    "release": (_event_model, "release"),
+    "request_path": (_event_model, "request_path"),
+    "trace_id": (_event_model, "trace_id"),
+}
+
+
 def wire_event(payload: dict) -> dict:
     """*payload* made acceptable to the receiver's ``ReportEventSerializer``
     and to the store, field by field — so a locally produced event can never
     be the one that gets a batch refused.
 
-    Text fields: plain ``str``, NULs and lone surrogates replaced (lengths are
-    the store's to fit, deliberately unbounded on the wire); a number or a
+    Text fields: plain ``str``, NULs and lone surrogates replaced, cut to
+    the store's own bound for the column (``_bound_text``: what the store
+    would keep anyway, so nothing stored changes, and no single event can
+    outgrow ``MIN_BATCH_BYTES`` after ``fit_event``); a number or a
     bool is its text, any other value (a dict, a list) its type name
     (``"<dict>"``), never its ``repr`` — a repr carries what redaction, which
     reads keys only in ``context``, cannot see. ``level`` /
@@ -752,17 +960,36 @@ def wire_event(payload: dict) -> dict:
     for name, default in _VOCABULARY_DEFAULTS.items():
         value = _as_text(event.get(name) or "")
         event[name] = value if value.strip() else default
+    _bound_text(event)
     for name in ("user_id", "event_id"):
         value = event.get(name)
         if value is not None:
             try:
-                event[name] = str(uuid.UUID(str(value)))
+                if not isinstance(value, uuid.UUID):
+                    value = uuid.UUID(str.__str__(value)) if isinstance(value, str) else None
+                event[name] = str(value) if value is not None else None
             except (ValueError, TypeError, AttributeError):
                 event[name] = None
     from .services import clamp_occurrences
 
     event["occurrences"] = clamp_occurrences(event.get("occurrences", 1) or 1)
     return event
+
+
+def _bound_text(event: dict) -> None:
+    """Cut each text field the way the store cuts it (``services.record``):
+    trace and message to ``MAX_TRACE``, every column-backed field with
+    ``bounds.fit`` against that column. Idempotent, so the store's own cut
+    of a capped value is a no-op and the row is what it always was."""
+    from . import bounds
+    from .services import MAX_TRACE
+
+    for name in ("trace", "message"):
+        if isinstance(event.get(name), str):
+            event[name] = event[name][:MAX_TRACE]
+    for name, (model, column) in _COLUMNS.items():
+        if isinstance(event.get(name), str):
+            event[name] = bounds.fit(model(), column, event[name])
 
 
 def _as_text(value) -> str:
@@ -784,8 +1011,9 @@ def _as_text(value) -> str:
 def _post(batch: list[dict]) -> "_Answer | bool":
     """POST the batch to the owner, once. Never raises, never sleeps.
 
-    The receiver's addressed answer on a 2xx (``_read_answer``), False on a
-    failure (``True`` from a replacement means delivered, nothing named). On a failure, records how the owner answered
+    The receiver's answer on a 202 or a readable 207 (``_read_answer``),
+    False on anything else (``True`` from a replacement means delivered,
+    nothing named). On a failure, records how the owner answered
     (``buffer.last_status``: the HTTP status, or None when nothing answered)
     for the fallback digest.
     """
@@ -813,10 +1041,12 @@ def _post(batch: list[dict]) -> "_Answer | bool":
         )
         timeout = float(alerts_settings.TIMEOUT_SECONDS)
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            if 200 <= response.status < 300:
-                return _read_answer(response)
-            buffer.last_status = response.status
-            logger.warning("alerts: owner answered %s", response.status)
+            status = response.status
+            answer = _read_answer(status, response) if 200 <= status < 300 else None
+            if answer is not None:
+                return answer
+            buffer.last_status = status
+            logger.warning("alerts: owner answered %s; the chunk is held", status)
     except urllib.error.HTTPError as exc:
         buffer.last_status = exc.code
         # A refusal will not become right by being repeated: the batch waits
@@ -862,6 +1092,7 @@ def _mark_up() -> None:
     buffer.failures = 0
     buffer.next_attempt_at = 0.0
     buffer.last_status = None
+    buffer.last_cause = None
 
 
 def _mark_down() -> None:
@@ -895,8 +1126,12 @@ def _maybe_fallback() -> None:
     buffer.last_fallback = now
     service = alerts_settings.SERVICE or "a service"
     status = buffer.last_status
-    if status is None:
+    if buffer.last_cause:
+        cause = buffer.last_cause
+    elif status is None:
         cause = "cannot reach the alert store"
+    elif status < 300:
+        cause = f"the alert store's answer cannot be read (HTTP {status})"
     elif status < 500:
         # The store WAS reached: a broken ALLOWED_HOSTS, a key, a proxy.
         cause = f"the alert store refuses the batch (HTTP {status})"
@@ -907,13 +1142,7 @@ def _maybe_fallback() -> None:
         + (f", {buffer.dropped} dropped" if buffer.dropped else "")
         + ")"
     )
-    lines = [subject, ""]
-    for item in items[-10:]:
-        lines.append(
-            f"[{item.get('level')}] {item.get('service')}: "
-            f"{(item.get('message') or '')[:200]}"
-        )
-    notify(subject, "\n".join(lines))
+    notify(subject, "\n".join([subject, ""] + [_digest_line(item) for item in items[-10:]]))
 
 
 def reset() -> None:

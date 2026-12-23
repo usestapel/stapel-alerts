@@ -30,6 +30,14 @@ REASON_INVALID = "invalid"
 REASON_STORE_FAILED = "store_failed"
 REASON_REJECTED = "rejected"
 
+#: The version of the rule ``ReportEventSerializer`` applies, stated in every
+#: ``POST /report`` answer. A reporter believes ``invalid`` only from a
+#: receiver on its own schema: another schema is another rule, and a stricter
+#: one would refuse healthy events. Bump it with any change to what the wire
+#: serializer accepts; ``tests/test_wire_schema.py`` pins each number to one
+#: shape.
+WIRE_SCHEMA = 1
+
 
 class WireDateTimeField(serializers.DateTimeField):
     """An ISO 8601 date-time read by library code alone.
@@ -238,6 +246,10 @@ class ReportResultSerializer(serializers.Serializer):
         "reporter's point of view."
     )
     refused = serializers.IntegerField(help_text="len(refused_events).")
+    schema = serializers.IntegerField(
+        help_text="The wire schema this receiver validates events by (WIRE_SCHEMA). "
+        "A reporter drops an event refused invalid only when it is its own."
+    )
     refused_events = RefusedEventSerializer(
         many=True,
         help_text="Events refused for good, by event_id. Drop exactly these; "
@@ -268,5 +280,6 @@ __all__ = [
     "REASON_INVALID",
     "REASON_STORE_FAILED",
     "REASON_REJECTED",
+    "WIRE_SCHEMA",
     "WireDateTimeField",
 ]

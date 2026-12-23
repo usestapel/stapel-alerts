@@ -223,18 +223,39 @@ misconfigured, older or partly failing receiver cannot produce. Exactly:
    `REST_FRAMEWORK["DATETIME_INPUT_FORMATS"]` or `TIME_ZONE`. After the
    repair the only such event is one whose `occurred_at` is not ISO 8601,
    which `capture()` never produces.
-2. AND another event of the same chunk was disposed of (stored, grouped,
-   ignored, a duplicate) by the same answer. A 207 that names every event
-   of a chunk is held whole, the owner marked down, the fallback raised.
+2. AND the same answer newly stored another event of the chunk (its
+   `accepted` count). A duplicate, an ignored event or one held for retry
+   is no evidence: each is what a misconfigured receiver answers too.
+3. AND the answer states the reporter's own wire schema (`schema` ==
+   `serializers.WIRE_SCHEMA`). Another library version may validate by
+   another rule, and a stricter one refuses healthy events as `invalid`.
+
+A 207 that names every event of a chunk and refuses one for good is held
+whole, the owner marked down, the fallback raised.
 
 Everything else is kept and sent again: what a host's
 `request_serializer_class` refuses (`retry_events`, reason `rejected`), a
-store failure (`store_failed`), a reason off the list, a 207 that cannot be
-read or lacks a list. A kept event marks the owner down, so the fallback
-digest names the cause. A drop that does happen is counted
-(`alerts_dropped_total{reason="refused_invalid"}`), logged (one WARNING a
-minute) and sent to the NOTIFY seam as its own digest (the first at once,
-then at most once per `FALLBACK_AFTER_MINUTES`, with the events' lines).
+store failure (`store_failed`), a reason off the list, an `invalid` without
+proofs 2 and 3, a 207 that cannot be read or lacks a list. A request
+refused as a whole marks the owner down (backoff, outage digest). An event
+kept one by one while the same receiver stores the events around it does
+not: it goes again with the next attempt, and once it has been kept in
+`PARK_AFTER_ATTEMPTS` such attempts AND `PARK_AFTER_MINUTES` have passed
+since the first, it is parked — out of the retry loop, counted
+(`alerts_dropped_total{reason="parked_<reason>"}`) and named once in a
+digest with its reason. An attempt in which the receiver stored nothing
+measures nothing and never counts toward parking. A drop that does happen
+is counted (`alerts_dropped_total{reason="refused_invalid"}`), logged (one
+WARNING a minute) and sent to the NOTIFY seam as its own digest (the first
+at once, then at most once per `FALLBACK_AFTER_MINUTES`, with the events'
+lines).
+
+**The wire schema is a contract.** `WIRE_SCHEMA` names one rule of
+`ReportEventSerializer`; bump it with any change to what that serializer
+accepts, and never make a schema stricter under the same number.
+`tests/test_wire_schema.py` pins each number to the serializer's shape and
+pins what schema 1 accepts, so neither can change silently. Every
+`POST /report` answer states it (`schema`).
 
 Why a misconfigured owner or replica cannot lose an event under this rule:
 its host settings cannot make the library's check fail, and what its host

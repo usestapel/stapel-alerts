@@ -12,8 +12,9 @@ failing receiver cannot produce:
 * and some other event of the same chunk was disposed of.
 
 What a host's ``request_serializer_class`` refuses is ``retry_events`` with
-reason ``rejected``: kept, sent again (another replica takes it), the owner
-marked down so the fallback fires. A 207 that refuses every event of a chunk
+reason ``rejected``: kept, sent again (another replica takes it); beside
+stored events the owner is not marked down, and the event is parked after
+its bounds (``test_parking``). A 207 that refuses every event of a chunk
 is a whole-request refusal: held, owner down, fallback. A drop that does
 happen is in the fallback digest, not only a log line and a metric.
 
@@ -215,9 +216,11 @@ def test_p2_one_differently_configured_replica_loses_nothing(
     assert dropped == []
 
 
-def test_p2_a_host_refusal_is_kept_marks_the_owner_down_and_reaches_the_fallback(
+def test_p2_a_host_refusal_is_kept_beside_stored_events_without_an_outage(
     wire, settings, monkeypatch, dropped, fallbacks
 ):
+    """The receiver stores the others: it is up, no outage digest; the kept
+    event is parked after its bounds (test_parking)."""
     settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "FALLBACK_AFTER_MINUTES": 0}
     monkeypatch.setattr(views.ReportView, "request_serializer_class", _PickyReport)
     for message in ("one-0", "two-1", "three-2"):
@@ -225,9 +228,9 @@ def test_p2_a_host_refusal_is_kept_marks_the_owner_down_and_reaches_the_fallback
     assert stapel_alerts.flush(3) is False
     assert sorted(stored_messages()) == ["one-0", "three-2"]
     assert [e["message"] for e in transport.buffer.peek()] == ["two-1"]
-    assert transport.buffer.down_since is not None
+    assert transport.buffer.down_since is None
     assert dropped == [] and transport.buffer.dropped == 0
-    assert fallbacks and "rejected: 1" in fallbacks[-1][0], fallbacks
+    assert fallbacks == []
     # The host's configuration is fixed: the held event goes up.
     monkeypatch.setattr(views.ReportView, "request_serializer_class", ReportSerializer)
     drain()

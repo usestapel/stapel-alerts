@@ -81,8 +81,10 @@ def test_an_event_bigger_than_the_configured_bound_is_cut_to_it(wire, settings):
 
 
 def test_an_event_that_fits_the_bound_but_not_the_proxy_is_held_uncut(wire, settings):
-    """The proxy's limit may be a reload: the event is held whole, the
-    events behind it go through, and the owner is down until it is taken."""
+    """The proxy's limit may be a reload: the event is held whole and the
+    events behind it go through. The owner is not marked down for it: the
+    same receiver stores everything else (it is parked after its bounds,
+    test_parking)."""
     settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "FALLBACK_AFTER_MINUTES": 0}
     big = {f"k{i}": "y" * 1_900 for i in range(20)}
     wire.plan = _proxy(20_000)
@@ -91,7 +93,8 @@ def test_an_event_that_fits_the_bound_but_not_the_proxy_is_held_uncut(wire, sett
     assert stapel_alerts.flush(3) is False
     assert [e["message"] for e in transport.buffer.peek()] == ["big"]
     assert sorted(m for m in stored_messages()) == sorted(behind)
-    assert "413" in (transport.buffer.last_cause or "")
+    assert list(transport.buffer.kept_reasons.values()) == ["413"]
+    assert transport.buffer.down_since is None
     wire.plan = lambda index, body: "ok"
     drain()
     row = ErrorEvent.objects.get(message="big")

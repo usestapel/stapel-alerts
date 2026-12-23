@@ -51,6 +51,7 @@ from .serializers import (
     REASON_REJECTED,
     REASON_STORE_FAILED,
     SETTABLE_STATUSES,
+    WIRE_SCHEMA,
     ErrorEventSerializer,
     IssueDetailSerializer,
     IssueFixSerializer,
@@ -310,7 +311,8 @@ _REPORT_OUTCOMES = (
     "202: every event was stored, grouped, ignored or found to be a duplicate. "
     "207: the same body, and some events carry an addressed outcome: "
     "`refused_events` (reason `invalid`: the event fails the library's own "
-    "validation, which no host setting changes; drop exactly these) and "
+    "validation, which no host setting changes; drop exactly these when "
+    "`schema` is the reporter's own and another event was `accepted`) and "
     "`retry_events` (reason `store_failed`: not stored now; reason `rejected`: "
     "this receiver's host serializer does not accept it; send both again). "
     "A 4xx refuses the request as a whole and addresses no event."
@@ -446,6 +448,7 @@ class ReportView(_AlertsView):
                 "unstorable": unstorable,
                 "duplicates": duplicates,
                 "refused": len(refused_events),
+                "schema": WIRE_SCHEMA,
                 "refused_events": refused_events,
                 "retry_events": retry_events,
             },

@@ -91,6 +91,19 @@ class _Buffer:
         self.refused_recent: deque = deque(maxlen=10)
         #: When the last digest of refused events was sent (monotonic).
         self.last_refused_digest: float = 0.0
+        #: The last attempt: a request refused as a whole; an event newly
+        #: stored; why each event it kept was kept (``_held_key`` → reason).
+        self.attempt_whole: bool = False
+        self.attempt_stored: bool = False
+        self.kept_reasons: dict = {}
+        #: Events held one by one beside stored ones: ``_held_key`` →
+        #: ``[first held at (_clock), attempts]``.
+        self.held: dict = {}
+        #: Events parked, not yet in a digest.
+        self.parked_pending: int = 0
+        self.parked_reasons: dict[str, int] = {}
+        self.parked_recent: deque = deque(maxlen=10)
+        self.last_parked_digest: float = 0.0
 
     def push(self, payload: dict, maximum: int) -> int:
         """Append; return how many of the oldest were dropped to fit."""
@@ -142,6 +155,14 @@ class _Buffer:
             self.refused_reasons = {}
             self.refused_recent.clear()
             self.last_refused_digest = 0.0
+            self.attempt_whole = False
+            self.attempt_stored = False
+            self.kept_reasons = {}
+            self.held = {}
+            self.parked_pending = 0
+            self.parked_reasons = {}
+            self.parked_recent.clear()
+            self.last_parked_digest = 0.0
 
     def after_fork(self) -> None:
         """A forked child: a fresh lock, and none of the parent's backlog."""
@@ -222,8 +243,10 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
     """Reporter mode: try the owner once, with everything the buffer holds.
 
     The batch goes up in chunks of the receiver's ``MAX_BATCH``; the first
-    failed chunk stops the attempt and it and everything after it go back
-    into the buffer, in order.
+    chunk refused as a whole stops the attempt and it and everything after
+    it go back into the buffer, in order, the owner marked down. Events the
+    receiver kept one by one while it stored others do not mark it down
+    (``_park_overdue``).
     """
     from ._delivery import _clock
     from .conf import alerts_settings
@@ -240,13 +263,23 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
         if not undelivered:
             _mark_up()
             delivered = True
+        elif buffer.attempt_stored and not buffer.attempt_whole:
+            # Only events kept one by one, beside events this receiver
+            # stored: the owner is up, nothing waits for a backoff, and an
+            # event it keeps refusing is parked once its bounds are spent.
+            _mark_up()
+            for item in _park_overdue(undelivered):
+                buffer.push(item, maximum)
+            delivered = False
         else:
             for item in undelivered:
                 buffer.push(item, maximum)
             _mark_down()
             _schedule_retry()
             delivered = False
+        _forget_released()
     _maybe_digest_refused()
+    _maybe_digest_parked()
     if not delivered:
         _maybe_fallback()
     return delivered
@@ -268,10 +301,17 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
     413 is a refusal of everything.
 
     An addressed answer (207) is settled per event (``_settle``).
+
+    Sets ``buffer.attempt_whole`` (a request was refused as a whole),
+    ``buffer.attempt_stored`` (some answer newly stored an event) and
+    ``buffer.kept_reasons`` (why each kept event was kept).
     """
     sent = 0
     kept: list[dict] = []
     buffer.last_cause = None
+    buffer.attempt_stored = False
+    buffer.attempt_whole = False
+    buffer.kept_reasons = {}
     held_for_size = 0
     while sent < len(batch):
         limit = _batch_limit()
@@ -285,6 +325,7 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
                     _shrink(limit, body)
                     continue
                 kept.append(batch[sent])
+                _note_reason(batch[sent], "413")
                 sent += 1
                 held_for_size += 1
                 buffer.last_cause = (
@@ -294,11 +335,15 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
                 )
                 continue
             buffer.last_cause = None
+            buffer.attempt_whole = True
             return kept + batch[sent:]
         _delivered_request()
+        if not isinstance(answer, _Answer) or answer.accepted > 0:
+            buffer.attempt_stored = True
         if isinstance(answer, _Answer):
             settled = _settle(batch[sent:sent + count], answer)
             if settled is None:
+                buffer.attempt_whole = True
                 buffer.last_status = 207
                 buffer.last_cause = (
                     "the alert store refuses every event of a batch by id (HTTP 207); "
@@ -449,32 +494,105 @@ def _settle(chunk: list[dict], answer: "_Answer") -> list[dict] | None:
     """Apply an addressed answer to the chunk it answers; return what to keep.
 
     An event is dropped only when the answer refuses it with a reason in
-    ``FINAL_REASONS`` AND some other event of the same chunk was disposed of
-    (stored, grouped, ignored, a duplicate). None — hold the chunk whole —
-    when the answer names every event: a receiver that takes nothing from a
-    healthy reporter is telling how it is configured, not which event is bad.
-    Only ids that are in *chunk* count: an answer cannot drop anything else.
+    ``FINAL_REASONS`` AND the same answer newly stored another event of the
+    chunk (``accepted``) AND it states the reporter's own ``WIRE_SCHEMA``. A
+    duplicate, an ignored event or one held for retry is no evidence of a
+    healthy receiver, and another schema is another rule: without both, a
+    refused event is kept like any other. None — hold the chunk whole — when
+    the answer names every event and refuses one for good: a receiver that
+    takes nothing from a healthy reporter is telling how it is configured,
+    not which event is bad. Only ids that are in *chunk* count: an answer
+    cannot drop anything else.
     """
+    from .serializers import WIRE_SCHEMA
+
     final = {}
     kept = []
-    disposed = 0
+    unnamed = 0
     for event in chunk:
         event_id = event.get("event_id")
         if event_id and event_id in answer.refused:
             reason = answer.refused[event_id]
             if reason in FINAL_REASONS:
                 final[event_id] = (reason, event)
-            else:
-                kept.append(event)
+            kept.append(event)
+            _note_reason(event, reason)
         elif event_id and event_id in answer.retry:
             kept.append(event)
+            _note_reason(event, answer.retry[event_id])
         else:
-            disposed += 1
-    if final and not disposed:
+            unnamed += 1
+    if final and not unnamed:
         return None
-    if final:
+    if final and answer.accepted > 0 and answer.schema == WIRE_SCHEMA:
         _drop_refused(final)
+        kept = [event for event in kept if event.get("event_id") not in final]
     return kept
+
+
+def _held_key(event: dict):
+    return event.get("event_id") or id(event)
+
+
+def _note_reason(event: dict, reason: str) -> None:
+    buffer.kept_reasons[_held_key(event)] = str(reason or "unknown")
+
+
+def _park_overdue(kept: list[dict]) -> list[dict]:
+    """Count an attempt for each event kept one by one beside stored events;
+    park those past both bounds; return the rest, in order.
+
+    Parked: out of the retry loop, counted
+    (``alerts_dropped_total{reason="parked_<reason>"}``) and named once in a
+    digest. Only after ``PARK_AFTER_ATTEMPTS`` such attempts AND
+    ``PARK_AFTER_MINUTES`` since the first, so neither a burst of captures
+    nor one slow hour parks an event on its own; 0 for either never parks.
+    """
+    from ._delivery import _clock
+    from .conf import alerts_settings
+
+    attempts = int(alerts_settings.PARK_AFTER_ATTEMPTS or 0)
+    minutes = float(alerts_settings.PARK_AFTER_MINUTES or 0)
+    now = _clock()
+    keep, parked = [], []
+    for event in kept:
+        state = buffer.held.setdefault(_held_key(event), [now, 0])
+        state[1] += 1
+        if attempts > 0 and minutes > 0 and state[1] >= attempts and now - state[0] >= minutes * 60:
+            parked.append(event)
+        else:
+            keep.append(event)
+    if parked:
+        _park(parked)
+    return keep
+
+
+def _park(parked: list[dict]) -> None:
+    from ._delivery import record_dropped
+
+    by_reason: dict[str, int] = {}
+    for event in parked:
+        key = _held_key(event)
+        reason = buffer.kept_reasons.get(key, "unknown")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        buffer.parked_recent.append((reason, event))
+        buffer.held.pop(key, None)
+    for reason, count in by_reason.items():
+        record_dropped(f"parked_{reason}", count)
+        buffer.parked_reasons[reason] = buffer.parked_reasons.get(reason, 0) + count
+    buffer.parked_pending += len(parked)
+    logger.warning(
+        "alerts: parked %d event(s) the alert store kept refusing while it stored others (%s)",
+        len(parked), ", ".join(f"{r}: {n}" for r, n in sorted(by_reason.items())),
+    )
+
+
+def _forget_released() -> None:
+    """Drop the retry state of events no longer held."""
+    if not buffer.held:
+        return
+    live = {_held_key(event) for event in buffer.peek()}
+    buffer.held = {key: state for key, state in buffer.held.items() if key in live}
 
 
 def _retry_cause(answer: "_Answer", kept: list[dict]) -> str:
@@ -488,14 +606,35 @@ def _retry_cause(answer: "_Answer", kept: list[dict]) -> str:
 
 
 class _Answer:
-    """What a 207 said about individual events, by ``event_id`` → reason."""
+    """What an answer said: individual events by ``event_id`` → reason, how
+    many events it newly stored, and the wire schema it validates by."""
 
-    __slots__ = ("refused", "retry")
+    __slots__ = ("refused", "retry", "accepted", "schema")
 
-    def __init__(self, refused: dict | None = None, retry: dict | set | None = None):
+    def __init__(
+        self,
+        refused: dict | None = None,
+        retry: dict | set | None = None,
+        *,
+        accepted: int = 0,
+        schema: int | None = None,
+    ):
         self.refused = refused or {}
         retry = retry or {}
         self.retry = retry if isinstance(retry, dict) else {r: "unknown" for r in retry}
+        self.accepted = accepted
+        self.schema = schema
+
+
+def _count(value) -> int:
+    """A count from an answer's body: a non-negative int, else 0."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _schema(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 _ANSWER_LISTS = ("refused_events", "retry_events")
@@ -506,7 +645,8 @@ def _read_answer(status: int, response) -> "_Answer | None":
 
     ``202`` — every event was disposed of, in every receiver version (0.5.2
     answers ``{accepted, ignored, unstorable}``): delivered, whatever its
-    body says or whether it can be read at all. ``207`` — some events carry
+    body says or whether it can be read at all; ``accepted`` is read when it
+    can be. ``207`` — some events carry
     an outcome; only a body that reads whole, with both lists, every entry an
     object with an ``event_id``, is acted on. Anything else (a cut body, a
     proxy's page, a list missing, a status no receiver answers) is no
@@ -514,7 +654,13 @@ def _read_answer(status: int, response) -> "_Answer | None":
     makes a second arrival a duplicate.
     """
     if status == 202:
-        return _Answer()
+        try:
+            body = json.loads(response.read())
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            return _Answer()
+        return _Answer(accepted=_count(body.get("accepted")), schema=_schema(body.get("schema")))
     if status != 207:
         return None
     try:
@@ -532,7 +678,12 @@ def _read_answer(status: int, response) -> "_Answer | None":
             if not isinstance(entry, dict) or not entry.get("event_id"):
                 return None
             named[key][str(entry["event_id"])] = str(entry.get("reason") or "unknown")
-    return _Answer(refused=named["refused_events"], retry=named["retry_events"])
+    return _Answer(
+        refused=named["refused_events"],
+        retry=named["retry_events"],
+        accepted=_count(body.get("accepted")),
+        schema=_schema(body.get("schema")),
+    )
 
 
 #: Seconds between two WARNINGs about refused events; the count is carried.
@@ -597,6 +748,33 @@ def _maybe_digest_refused() -> None:
     buffer.refused_pending = 0
     buffer.refused_reasons = {}
     buffer.refused_recent.clear()
+
+
+def _maybe_digest_parked() -> None:
+    """Name parked events in a digest to the NOTIFY seam, each in one: the
+    first at once, later ones at most once per ``FALLBACK_AFTER_MINUTES``
+    with the count carried."""
+    from .conf import alerts_settings
+    from .fallback import notify
+
+    if not buffer.parked_pending:
+        return
+    now = time.monotonic()
+    every = float(alerts_settings.FALLBACK_AFTER_MINUTES) * 60
+    if buffer.last_parked_digest and now - buffer.last_parked_digest < every:
+        return
+    service = alerts_settings.SERVICE or "a service"
+    reasons = ", ".join(f"{r}: {n}" for r, n in sorted(buffer.parked_reasons.items()))
+    subject = (
+        f"alerts: {service}: parked {buffer.parked_pending} event(s) the alert store "
+        f"kept refusing while it stored others ({reasons}); they are not sent again"
+    )
+    lines = [f"({reason}) {_digest_line(event)}" for reason, event in buffer.parked_recent]
+    notify(subject, "\n".join([subject, ""] + lines))
+    buffer.last_parked_digest = now
+    buffer.parked_pending = 0
+    buffer.parked_reasons = {}
+    buffer.parked_recent.clear()
 
 
 def _digest_line(item: dict) -> str:

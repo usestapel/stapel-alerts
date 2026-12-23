@@ -85,7 +85,7 @@ STAPEL_ALERTS = {
 
 | key | default | what it decides |
 |---|---|---|
-| `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`), and not the 0.4.1 behaviour: one attempt per capture, backoff as state (no sleeping retries), context copied, `occurred_at` added |
+| `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`), and not the 0.4.1 behaviour: one attempt per capture of at most `transport.SYNC_MAX_EVENTS` (10) events, backoff as state (no sleeping retries), context copied, `occurred_at` added; in owner mode, inside the caller's transaction, stored events leave the buffer only on commit (a rollback keeps them held) |
 | `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING. The other reasons: `buffer_full` (oldest evicted from the outage buffer), `refused_invalid` (the receiver refused the event by id with the library's own check, beside events it stored; also sent as a digest to `NOTIFY`) |
 | `FLUSH_ON_EXIT_SECONDS` | `2.0` | at interpreter exit and on Celery's `worker_process_shutdown`: one last attempt, no backoff, at most this long |
 

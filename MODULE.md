@@ -148,7 +148,13 @@ hides a live bug behind one marked fixed, and that failure is silent.
   connection is closed as soon as the queue is empty and when the worker
   stops, so an idle process holds no backend whatever `CONN_MAX_AGE` says.
   Because the store is written outside the caller's transaction, an alert
-  raised inside a transaction that later rolls back is kept. The caller's
+  raised inside a transaction that later rolls back is kept. With
+  `DELIVERY="sync"` an owner stores inside the caller's transaction, and
+  what it stored there leaves the outage buffer only on the outermost
+  commit (`transaction.on_commit`): a rollback keeps it held. An owner's
+  first store failure that says the store is unreachable
+  (`transport._unreachable_errors`) holds the rest of the attempt and backs
+  off; do not loop over every held event against a dead database. The caller's
   `context` is copied at capture time by a walk (`transport.json_safe`):
   every `Mapping` (not only `dict`), dataclasses, namedtuples and
   pydantic-shaped models are walked with their keys; keys become plain
@@ -178,7 +184,9 @@ hides a live bug behind one marked fixed, and that failure is silent.
   and re-sends, the learned limit doubles back after `RECOVER_AFTER`
   delivered requests; an event refused alone with a 413 is held uncut
   while the rest go on; only an event bigger than `BATCH_MAX_BYTES` itself
-  goes as a `fit_event` copy. The retry schedule is
+  goes as a `fit_event` copy. `flush()` attempts every held event, also one
+  inside its own backoff step, without counting it toward parking. The
+  retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked
@@ -263,7 +271,9 @@ lines).
 **The wire schema is a contract.** `WIRE_SCHEMA` names one rule of
 `ReportEventSerializer`; bump it with any change to what that serializer
 accepts, and never make a schema stricter under the same number.
-`tests/test_wire_schema.py` pins each number to the serializer's shape and
+`tests/test_wire_schema.py` pins each number to the shape of the event
+serializer `ReportSerializer` validates by (with the constants, regexes and
+helpers of this library its code reads) and
 pins what schema 1 accepts, so neither can change silently. Every
 `POST /report` answer states it (`schema`).
 
@@ -309,7 +319,8 @@ secret, in the reporter (before queueing) and in the store (before writing).
   `OrderedDict`, `defaultdict`, `deque` and dict views are walked the same
   way. A class, a function, a dataclass, a namedtuple or any other object
   with its own `__repr__` is that repr, with each `name=value` and
-  `'name': value` whose name is a secret masked (`redaction.mask_text`). Do not
+  `'name': value` (a dotted `obj.name=` too, names up to 128 characters)
+  whose name is a secret masked (`redaction.mask_text`). Do not
   change what these print: the fingerprint is taken over it, and a changed
   text reopens every existing issue (`tests/test_fingerprint_stability.py`
   pins 0.5.2's values for 44 inputs). An exception class or object with its
@@ -321,7 +332,9 @@ secret, in the reporter (before queueing) and in the store (before writing).
   `ValidationError`, `subprocess.CalledProcessError` print their arguments
   unmasked, in the message and the trace —, in an `ExceptionGroup`'s
   sub-exceptions or an exception's notes (trace only), in an own repr in
-  any form but `name=value` / `'name': value` (`<Conn postgres://u:secret@db>`),
+  any form but `name=value` / `'name': value` (`<Conn postgres://u:secret@db>`,
+  `password: x`, `--password x`, `DB_PASSWORD=x`, `dbPassword=x`; of
+  `password=a b` only `a`),
   a source line in a traceback, a plain-text `message`, `request_path` or
   `release` travels and is stored as it is. In `context`, an object that is
   not walked becomes its type name, never its repr.

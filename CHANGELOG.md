@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] - 2026-12-24
 
 **Upgrade notes — read first.**
 
@@ -8,7 +8,7 @@
 - **New receiver code before `migrate`:** every event that carries an `event_id` fails to store; the receiver answers 422 `error.422.alerts_report_not_storable` (207 with `retry_events` reason `store_failed` when something else in the batch was stored) and HTTP reporters hold those events and send them again once the table exists. Id-less events from 0.5.2 reporters are stored as before.
 - **New code before `migrate` in an owner or a monolith:** its own in-process captures cannot be stored either; they are held in the process's outage buffer (`BUFFER_MAX`, `RETRY_BACKOFF`, the fallback digest after `FALLBACK_AFTER_MINUTES`) and stored once the table exists — lost only if the process exits first (as any held event). `flush()` says False while they are held.
 - **After a data-only restore** (or a logical-replication switchover) of the owner's database, run `manage.py sqlsequencereset alerts | manage.py dbshell`: until the ledger's id sequence has passed its rows, new events fail as `store_failed` and are held (never answered as duplicates), and each failed insert moves the sequence one step.
-- **Rollback:** deploy 0.5.2 code first; reversing the migrations afterwards is optional (`migrate alerts 0001`; 0.5.2 never reads the table).
+- **Rollback:** deploy 0.5.2 code first; the table can stay (0.5.2 never reads it). To drop it, run `migrate alerts 0001` from a one-off 0.6.0 process once no serving process runs 0.6.0. 0.5.2 does not ship 0002/0003, so its own `migrate` cannot reverse them.
 - **Grouping:** fingerprints are 0.5.2's except where 0.5.2 hashed a secret's own text (see "Upgrade notes — grouping" below).
 
 Minor. Two migrations: 0002 a new table, `alerts_received_event`; 0003 two nullable columns on it. New settings `INTAKE_LEDGER_DAYS`, `BATCH_MAX_BYTES`, `PARK_AFTER_ATTEMPTS`, `PARK_AFTER_MINUTES`. Boot check `stapel_alerts.E003` replaces `W004`. The HTTP contract only gains optional fields and a 207. The stapel-core floor does not move.
@@ -40,7 +40,7 @@ Owner first, then reporters.
 
 **Upgrade notes — grouping.** Fingerprints are the ones 0.5.2 takes: `tests/test_fingerprint_stability.py` pins 44 inputs (classes, functions, dataclasses, namedtuples, own reprs, `OrderedDict` — whose repr differs on Python 3.11 in 0.5.2 too —, `defaultdict`, `deque`, dict views, exceptions, containers) against 0.5.2 from PyPI on Python 3.11–3.14, and 42 are equal (41 on 3.11, where 0.5.2 printed a secret `OrderedDict` as pairs and hashed the secret). Changed only where 0.5.2 hashed a secret's own text: a value under a secret key name that the normaliser does not read as a payload value — in a printed container a string containing a quote, a float, a nested container, or a value in a dict that itself contains a dict; in an own repr a `name=value` (`Login(user='bob', password='…')`). Those messages are now masked, so such an issue opens again once, as a new issue. Not masked, and grouped as before: an exception class with its own `__str__` (see Known limits) is sent as that class prints it.
 
-1. **The owner** (the process that mounts `stapel_alerts.urls`): `manage.py migrate`, then the new code. 0002 creates one new, empty table with its unique and `received_at` indexes; 0003 adds two nullable columns to it (`error_event_id`, `forwarded_at`; no default, no rewrite). Neither touches, rewrites or locks `alerts_error_event` or `alerts_issue`, so their cost does not grow with the store. Reversible, after the code is back on 0.5.2: `migrate alerts 0002` drops the two columns (a forward that is not done is not made again), `migrate alerts 0001` drops the table (duplicate checking stops; nothing else changes). Before deploying, check `manage.py check`: an owner that relied on `MODE="auto"` with an `OWNER_URL` in its environment now fails E003 — set `MODE="owner"`. A `SILENCED_SYSTEM_CHECKS` entry for `W004` no longer silences anything.
+1. **The owner** (the process that mounts `stapel_alerts.urls`): `manage.py migrate`, then the new code. 0002 creates one new, empty table with its unique and `received_at` indexes; 0003 adds two nullable columns to it (`error_event_id`, `forwarded_at`; no default, no rewrite). Neither touches, rewrites or locks `alerts_error_event` or `alerts_issue`, so their cost does not grow with the store. Reversible, but not by 0.5.2 code: it does not ship 0002/0003, so its own `migrate` cannot reverse them. Deploy 0.5.2 code first; the table can stay. To reverse, use a one-off 0.6.0 process once no serving process runs 0.6.0: `migrate alerts 0002` drops the two columns (a forward that is not done is not made again), `migrate alerts 0001` drops the table (duplicate checking stops; nothing else changes). Before deploying, check `manage.py check`: an owner that relied on `MODE="auto"` with an `OWNER_URL` in its environment now fails E003 — set `MODE="owner"`. A `SILENCED_SYSTEM_CHECKS` entry for `W004` no longer silences anything.
 2. **Reporters**, in any order.
 
 A fleet with mixed versions:
@@ -63,7 +63,7 @@ A fleet with mixed versions:
 - A foreign `202` with any body counts as delivered (a proxy answering 202 for the store). Narrower than 0.5.2, where any 2xx did; a 200, 204 or an unreadable 207 now holds the chunk.
 - Redaction reads key names only: a secret inside a value under an ordinary key (`{"note": "token=abc"}`), in `message`, `trace` or `request_path` is not redacted, on either side.
 - 0.5.2's two known limits are closed for 0.6 reporters: an unrepairable event no longer holds its batch (it is refused by id), and a batch is bounded and split by bytes.
-- In sync owner mode, an event captured inside a transaction that rolls back, on a thread that stays alive, is stored at that thread's next capture or deliver; other threads pick it up only after `IN_FLIGHT_STALE_SECONDS` (300 s).
+- In sync owner mode, an event captured inside a transaction that rolls back, on a thread that stays alive, is taken up at that thread's next capture or deliver: stored then, or held and stored later if that call is itself inside a transaction or a backoff window. Other threads pick it up only after `IN_FLIGHT_STALE_SECONDS` (300 s).
 - A capture inside a transaction opened by hand with `set_autocommit(False)` rather than `atomic()` leaves `lock_timeout` at `STORE_LOCK_TIMEOUT_MS` for the rest of that transaction on PostgreSQL, and the event is not kept if that transaction rolls back.
 
 ## [0.5.2] — 2026-12-23

@@ -21,7 +21,6 @@ the outage worse.
 from __future__ import annotations
 
 import logging
-import re
 
 from django.db import transaction
 from django.utils import timezone
@@ -30,13 +29,16 @@ from . import bounds
 from . import normalise as norm
 from .ignore import is_ignored
 from .models import ErrorEvent, EventKind, Issue, IssueStatus, Level
+from .redaction import (  # noqa: F401 - re-exported, the historical import path
+    ALERTS_REDACT_FIELDS,
+    MAX_CONTEXT_VALUE,
+    is_secret_key,
+    redact,
+    secret_names,
+)
 
 logger = logging.getLogger(__name__)
 
-#: Context values are truncated to this before storage. A trace with a 4 MB
-#: serialized payload attached is not more diagnostic than one with 2 kB of
-#: it, and the store must not become the biggest table in the database.
-MAX_CONTEXT_VALUE = 2000
 MAX_TRACE = 60000
 
 #: The two facts this module puts on the comm bus. Schemas live in
@@ -49,111 +51,6 @@ MAX_TRACE = 60000
 #: which are the same two thresholds the notification path uses.
 EVENT_ISSUE_OPENED = "alerts.issue.opened"
 EVENT_ISSUE_REGRESSED = "alerts.issue.regressed"
-
-
-def redact(context: dict | None) -> dict:
-    """Strip secret-bearing keys out of *context* before it is stored.
-
-    The key list is core's (``STAPEL_OBSERVABILITY["REDACT_FIELDS"]``), read
-    at call time — a host that adds its own secret field name gets it honoured
-    here without this module knowing the name. Every mapping is walked (any
-    ``collections.abc.Mapping``, keys made plain strings as in
-    ``transport.json_safe``), lists and tuples too, to a depth of four; a
-    two-item list whose first item is a secret key name (``request.META.items()``)
-    has its second item redacted. Matching is ``is_secret_key``.
-    """
-    if not context:
-        return {}
-    secret = secret_names()
-    from collections.abc import Mapping
-
-    from .transport import _key
-
-    def _walk(value, depth=0):
-        if depth > 4:
-            return "<deep>"
-        if isinstance(value, Mapping):
-            out = {}
-            for k, v in list(value.items()):
-                name = _key(k)
-                out[name] = "***" if is_secret_key(name, secret) else _walk(v, depth + 1)
-            return out
-        if isinstance(value, (list, tuple)):
-            if len(value) == 2 and isinstance(value[0], str) and is_secret_key(value[0], secret):
-                return [_walk(value[0], depth + 1), "***"]
-            return [_walk(v, depth + 1) for v in value[:50]]
-        if isinstance(value, str):
-            return str.__str__(value)[:MAX_CONTEXT_VALUE]
-        if isinstance(value, (int, float, bool)) or value is None:
-            return value
-        return f"<{type(value).__name__}>"
-
-    return _walk(context)
-
-
-#: Names redacted on top of core's ``REDACT_FIELDS``: the header and form
-#: names a request context carries. Compared after ``_normalise_name``.
-ALERTS_REDACT_FIELDS = (
-    "set-cookie", "x-api-key", "api-key", "secret_key", "proxy-authorization",
-    "x-auth-token", "x-csrftoken", "csrftoken", "sessionid", "session_id",
-    "accesstoken", "new_password", "password1", "password2",
-)
-
-
-_CASE_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-
-
-def _normalise_name(name: str) -> str:
-    return str(name).lower().replace("-", "_")
-
-
-def _name_forms(name: str) -> tuple[str, ...]:
-    """The spellings a key is matched in: as written, and with ``_`` at each
-    camelCase boundary (``secretKey`` -> ``secret_key``)."""
-    plain = _normalise_name(name)
-    split = _normalise_name(_CASE_BOUNDARY.sub("_", str(name)))
-    return (plain,) if split == plain else (plain, split)
-
-
-def secret_names() -> frozenset:
-    """Core's ``REDACT_FIELDS`` (read at call time) plus
-    ``ALERTS_REDACT_FIELDS``, normalised: lower case, ``-`` as ``_``."""
-    try:
-        from stapel_core.observability.conf import observability_settings
-
-        core = tuple(observability_settings.REDACT_FIELDS or ())
-    except Exception:  # pragma: no cover - a library must not need the setting
-        core = ()
-    return frozenset(_normalise_name(f) for f in (*core, *ALERTS_REDACT_FIELDS))
-
-
-#: Separators between the segments of a stringified composite key
-#: (``"('user', 'password')"``, ``"Cls.TOKEN"``, ``"user.password"``).
-#: ``_`` and ``-`` are part of a name: ``access_token`` is one segment.
-_KEY_SEGMENT_SEPARATOR = re.compile(r"[^a-z0-9_]+")
-#: Django's ``request.META`` spelling of a header (``HTTP_AUTHORIZATION``).
-_META_HEADER_PREFIX = "http_"
-
-
-def is_secret_key(name: str, secret: frozenset) -> bool:
-    """Whether a context key names a secret.
-
-    Exact match against *secret* (``secret_names()``), ignoring case,
-    treating ``-`` as ``_`` and a camelCase boundary as ``_`` too, applied to the whole key and to each segment of
-    it, where segments are split on any character other than a letter, digit,
-    ``_`` or ``-``; a segment with Django's ``HTTP_`` header prefix also
-    matches without it. ``password_hint`` and ``passwords`` do not match
-    ``password``.
-    """
-    candidates = []
-    for form in _name_forms(name):
-        candidates += [form, *(s for s in _KEY_SEGMENT_SEPARATOR.split(form) if s)]
-    for candidate in candidates:
-        if candidate in secret:
-            return True
-        if candidate.startswith(_META_HEADER_PREFIX) and candidate[len(_META_HEADER_PREFIX):] in secret:
-            return True
-    return False
 
 
 def _candidates(service: str, exc_class: str, limit: int):

@@ -352,6 +352,8 @@ def test_a_sync_capture_in_a_broken_transaction_only_holds(settings, monkeypatch
             raise RuntimeError("rolls back")
     assert calls == []
     assert _held() == ["in a broken transaction"]
+    # The host's transaction is broken, not the store.
+    assert transport.buffer.down_since is None
 
 
 def test_a_sync_capture_bounds_its_work(settings, monkeypatch):

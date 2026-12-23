@@ -97,6 +97,46 @@ class _Run:
             raise self.error
 
 
+# ── No lock is held across a store ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("inside", [True, False], ids=["in-a-transaction", "autocommit"])
+def test_a_store_in_progress_never_makes_another_capture_wait(settings, monkeypatch, watchdog, inside):
+    """One thread's store is slow (a lock, a slow disk); another thread's
+    capture meanwhile does not wait for it."""
+    _owner(settings)
+    real = transport._record_bounded
+    entered, gate = threading.Event(), threading.Event()
+
+    def _slow(payload, source):
+        if payload.get("message") == "slow":
+            entered.set()
+            gate.wait(10)
+        return real(payload, source)
+
+    monkeypatch.setattr(transport, "_record_bounded", _slow)
+
+    def _slow_capture():
+        if inside:
+            with transaction.atomic():
+                capture("slow")
+        else:
+            capture("slow")
+
+    slow = _Run(_slow_capture, "slow").start()
+    try:
+        assert entered.wait(5)
+        fast = _Run(lambda: capture("fast"), "fast").start()
+        fast.thread.join(3)
+        finished = not fast.thread.is_alive()
+    finally:
+        gate.set()
+    slow.join()
+    fast.join()
+    assert finished, "a capture waited for another thread's store"
+    assert sorted(stored_messages()) == ["fast", "slow"]
+
+
 # ── Two transactions capturing at once ─────────────────────────────────
 
 
@@ -385,6 +425,9 @@ def test_an_expired_mark_whose_transaction_then_commits_is_stored_once(
     ledger keeps one row whatever the order."""
     _owner(settings)
     monkeypatch.setattr(transport, "IN_FLIGHT_STALE_SECONDS", 0.0)
+    calls = []
+    real = services.record
+    monkeypatch.setattr(services, "record", lambda **kw: calls.append(kw["message"]) or real(**kw))
     a_in, go = threading.Event(), threading.Event()
 
     def _a():
@@ -400,9 +443,28 @@ def test_an_expired_mark_whose_transaction_then_commits_is_stored_once(
     assert time.monotonic() - started < ONE_LOCK
     go.set()
     a.join()
-    transport.deliver([], respect_backoff=False)
+    # The commit released it: not attempted again.
+    assert len(transport.buffer) == 0
+    assert calls == ["long transaction", "long transaction"]
     assert stored_messages() == ["long transaction"]
     assert ReceivedEvent.objects.count() == 1
+    assert len(transport.buffer) == 0
+
+
+def test_a_commit_attempts_nothing_its_own_transaction_stored(settings, monkeypatch):
+    """Events stored at two savepoint depths of one transaction: the commit
+    releases both and attempts only what was held before."""
+    _owner(settings)
+    transport.hold([_payload("held")])
+    calls = []
+    real = services.record
+    monkeypatch.setattr(services, "record", lambda **kw: calls.append(kw["message"]) or real(**kw))
+    with transaction.atomic():
+        capture("outer")
+        with transaction.atomic():
+            capture("inner")
+    assert sorted(calls) == ["held", "inner", "outer"]
+    assert sorted(stored_messages()) == ["held", "inner", "outer"]
     assert len(transport.buffer) == 0
 
 
@@ -446,3 +508,27 @@ def test_the_worker_never_waits_on_an_open_caller_transaction(settings, watchdog
     assert sorted(worker) == ["busy issue", "quiet issue"]
     assert stapel_alerts.flush(10) is True
     assert dict(_counts()) == {"busy issue": 2, "quiet issue": 1}
+
+
+def test_the_worker_does_not_spin_on_events_it_may_not_attempt(settings, monkeypatch):
+    """Only events in a caller's open transaction are left, and the retry
+    timer is armed: the worker waits instead of attempting nothing in a loop."""
+    from stapel_alerts import _delivery
+
+    _owner(settings, DELIVERY="async", RETRY_BACKOFF=[0.01])
+    group = transport._Pending(connection, transport._Token())
+    group.events.append(_payload("in flight"))
+    transport.buffer.pending.append(group)
+    transport.buffer.failures = 1
+    transport.buffer.next_attempt_at = 0.0
+    calls = []
+    real = transport.deliver
+    monkeypatch.setattr(
+        transport, "deliver", lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    )
+    state = _delivery._get_state()
+    with state.cv:
+        assert _delivery._ensure_worker(state)
+    time.sleep(0.5)
+    assert len(calls) <= 1, f"{len(calls)} empty attempts"
+    transport.buffer.pending.clear()

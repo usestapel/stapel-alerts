@@ -145,12 +145,18 @@
       "name": "capture",
       "kind": "factory",
       "path": "stapel_alerts._capture.capture",
-      "intent": "The one call every input and every library makes: capture(exc) or capture(\"text\", level=..., context={...}). Where it goes is a deployment question this answers, not a caller question — the local store when this process owns it, HTTP-with-a-service-key when it does not — which is what makes the same line correct in a monolith and in a microservice. It cannot raise (every caller is on a failure path) and it is rate limited per fingerprint, with what the limiter dropped carried into the next accepted event's occurrences so the count stays true. Never construct an Issue or an ErrorEvent directly: services.record is the only writer and doing it by hand skips grouping, the regression flip, the event cap, the Sentry forward and the post-commit hooks.",
+      "intent": "The one call every input and every library makes: capture(exc) or capture(\"text\", level=..., context={...}). Where it goes is a deployment question this answers, not a caller question — the local store when this process owns it, HTTP-with-a-service-key when it does not — which is what makes the same line correct in a monolith and in a microservice. It only enqueues: a background worker delivers, so an unreachable owner never stalls the caller. It cannot raise (every caller is on a failure path) and it is rate limited per fingerprint, with what the limiter dropped carried into the next accepted event's occurrences so the count stays true. Never construct an Issue or an ErrorEvent directly: services.record is the only writer and doing it by hand skips grouping, the regression flip, the event cap, the Sentry forward and the post-commit hooks.",
       "instead_of": [
         "logging.exception",
         "sentry_sdk.capture_exception",
         "stapel_alerts.models.ErrorEvent.objects.create"
       ]
+    },
+    {
+      "name": "flush",
+      "kind": "factory",
+      "path": "stapel_alerts._capture.flush",
+      "intent": "Wait, at most timeout seconds, until what capture() queued has reached a store; True when it all did. THE test seam (delivery runs on a background thread; in owner mode assert rows from a transactional test) and what a short-lived process calls before exiting if it cannot rely on atexit. Not DELIVERY=\"sync\", which is an emergency switch."
     },
     {
       "name": "reset_rate_limit",

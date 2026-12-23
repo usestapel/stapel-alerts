@@ -230,15 +230,30 @@ def reinstall_log_handler(*args, **kwargs) -> None:
     install_log_handler()
 
 
+def flush_on_worker_shutdown(*args, **kwargs) -> None:
+    """Receiver for ``worker_process_shutdown``: a prefork child exits through
+    ``os._exit``, which skips ``atexit``, so its queue is flushed here."""
+    from ._delivery import flush
+    from .conf import alerts_settings
+
+    try:
+        flush(float(alerts_settings.FLUSH_ON_EXIT_SECONDS))
+    except Exception:
+        logger.warning("alerts: flush on worker shutdown failed", exc_info=True)
+
+
 def connect_celery() -> bool:
     """Connect the Celery signals if celery is importable. Returns whether it was."""
     try:
-        from celery.signals import after_setup_logger, task_failure
+        from celery.signals import after_setup_logger, task_failure, worker_process_shutdown
     except Exception:
         return False
     task_failure.connect(on_task_failure, weak=False, dispatch_uid="stapel_alerts")
     after_setup_logger.connect(
         reinstall_log_handler, weak=False, dispatch_uid="stapel_alerts_logging"
+    )
+    worker_process_shutdown.connect(
+        flush_on_worker_shutdown, weak=False, dispatch_uid="stapel_alerts_flush"
     )
     return True
 
@@ -357,6 +372,7 @@ __all__ = [
     "capture_handler_failure",
     "connect_celery",
     "reinstall_log_handler",
+    "flush_on_worker_shutdown",
     "connect_dlq",
     "install_log_handler",
     "level_for",

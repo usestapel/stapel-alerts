@@ -28,7 +28,7 @@ pip install git+https://github.com/usestapel/stapel-alerts
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | HTTP operations | 5 |
 | Config axes | 6 |
-| Usage surface | 18 |
+| Usage surface | 19 |
 | Extension points | 7 |
 | Error codes | 51 |
 | Fleet dependencies | [`celery`](https://github.com/usestapel/celery) (optional) · [`sentry-sdk`](https://github.com/usestapel/sentry-sdk) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) · [`stapel-notifications`](https://github.com/usestapel/stapel-notifications) (optional) |

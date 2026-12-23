@@ -39,6 +39,7 @@ fails if any future export takes a submodule's name back.
 __all__ = [
     "alerts_settings",
     "capture",
+    "flush",
 ]
 
 #: export name -> the PRIVATE module that defines it. The values must never be
@@ -46,6 +47,7 @@ __all__ = [
 _LAZY_EXPORTS = {
     "alerts_settings": ".conf",
     "capture": "._capture",
+    "flush": "._capture",
 }
 
 

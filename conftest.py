@@ -104,3 +104,22 @@ def sent_fallback(monkeypatch):
     monkeypatch.setattr("stapel_alerts.fallback.notify", _notify)
     monkeypatch.setattr("stapel_alerts.transport.notify", _notify, raising=False)
     return sent
+
+
+def pytest_collection_modifyitems(items):
+    """Every database test is transactional.
+
+    Delivery runs on a background thread with its own database connection
+    (stapel_alerts._delivery), so a test transaction that is rolled back at
+    the end cannot contain what the worker wrote — a row filed by a WARNING
+    in one test would still be there in the next. A transactional test
+    truncates instead, whichever connection wrote. A test that needs the
+    rollback itself says ``django_db(transaction=False)`` and captures nothing.
+    """
+    for item in items:
+        marker = item.get_closest_marker("django_db")
+        if marker is not None and "transaction" not in marker.kwargs:
+            item.add_marker(
+                pytest.mark.django_db(*marker.args, **{**marker.kwargs, "transaction": True}),
+                append=False,
+            )

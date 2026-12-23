@@ -152,11 +152,25 @@ DEFAULTS = {
     # down. Oldest are dropped past this, with a count kept, so a reporter can
     # never OOM because the alert store is the thing that is broken.
     "BUFFER_MAX": 500,
-    # Retry backoff for the reporter, in seconds. Exhausted → fallback.
+    # Retry backoff for the reporter, in seconds: after the Nth consecutive
+    # failure the delivery worker makes no attempt for RETRY_BACKOFF[N-1]
+    # seconds (the last step repeats) and only accumulates. Never a sleep in
+    # a caller's thread. Empty = no timer; held events go with the next one.
     "RETRY_BACKOFF": [1, 5, 30],
-    # Seconds to wait on the owner's HTTP endpoint. Short: reporting an alert
-    # must never become the slowest thing in a request.
+    # Seconds to wait on the owner's HTTP endpoint, per attempt.
     "TIMEOUT_SECONDS": 3.0,
+    # "async" (default): capture() appends to a bounded queue and returns; one
+    # daemon thread per process delivers, in owner and reporter mode alike.
+    # "sync": deliver in the caller's thread. An emergency switch for a host
+    # where a background thread is the problem — not a test seam (tests call
+    # stapel_alerts.flush()).
+    "DELIVERY": "async",
+    # The hand-off queue's bound. Full = the NEW event is dropped (counted in
+    # alerts_dropped_total and in the fallback digest), the queued ones kept.
+    "QUEUE_MAX": 1000,
+    # At interpreter exit (and on Celery's worker_process_shutdown) the worker
+    # gets this long for one last attempt, without backoff.
+    "FLUSH_ON_EXIT_SECONDS": 2.0,
 
     # ── Monitoring watchdog ───────────────────────────────────────────
     # The blind-spot watchdog (see monitoring.py). Empty PROMETHEUS_URL =

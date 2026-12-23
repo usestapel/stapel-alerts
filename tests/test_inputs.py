@@ -1,13 +1,18 @@
 """The inputs — a host gets these by installing the app, not by wiring them.
 
-The capture facade's two invariants are tested first, because everything below
+The capture facade's invariants are tested first, because everything below
 depends on them: it never raises, and it is rate limited per fingerprint.
+
+Delivery is on a background thread, so every assertion about the store is
+preceded by ``flush()`` — including the ones that assert NOTHING was stored,
+which would otherwise pass before the worker had written anything.
 """
 import logging
 import sys
 
 import pytest
 
+from stapel_alerts import flush
 from stapel_alerts._capture import capture, reset_rate_limit
 from stapel_alerts.inputs import (
     AlertsLogHandler,
@@ -38,6 +43,7 @@ def _boom(message="boom"):
 
 def test_capture_stores_an_exception_with_its_trace():
     assert capture(_boom()) is True
+    assert flush() is True
 
     event = ErrorEvent.objects.get()
     assert "ValueError: boom" in event.message
@@ -47,6 +53,7 @@ def test_capture_stores_an_exception_with_its_trace():
 
 def test_capture_stores_a_bare_message():
     assert capture("STT provider exhausted", level="error", context={"provider": "x"}) is True
+    assert flush() is True
 
     event = ErrorEvent.objects.get()
     assert event.message == "STT provider exhausted"
@@ -57,11 +64,12 @@ def test_capture_never_raises_when_the_store_is_broken(monkeypatch):
     """Every caller is on a failure path. An alert library that can turn a
     handled failure into an unhandled one gets removed after the first time."""
     def _explode(payload):
-        raise RuntimeError("the database is gone")
+        raise RuntimeError("the queue is gone")
 
-    monkeypatch.setattr("stapel_alerts.transport.send", _explode)
+    monkeypatch.setattr("stapel_alerts._delivery.enqueue", _explode)
 
     assert capture(_boom()) is False
+    assert flush() is True
     assert ErrorEvent.objects.count() == 0
 
 
@@ -74,6 +82,7 @@ def test_a_rate_limit_drops_repeats_of_one_fingerprint(settings):
     accepted = [capture(_boom("same")) for _ in range(5)]
 
     assert accepted == [True, True, False, False, False]
+    assert flush() is True
     assert ErrorEvent.objects.count() == 2
 
 
@@ -91,6 +100,7 @@ def test_what_the_rate_limit_dropped_is_counted_on_the_next_accepted_event(setti
     import time
     time.sleep(0.06)                # the window rolls over
     capture(_boom("same"))          # accepted, carrying the 4 it swallowed
+    assert flush() is True
 
     issue = Issue.objects.get()
     assert ErrorEvent.objects.count() == 2
@@ -120,6 +130,7 @@ def test_a_warning_becomes_an_alert():
     ), "installing the app must install the handler"
 
     logging.getLogger("some.host.module").warning("disk is at %d%%", 94)
+    assert flush() is True
 
     event = ErrorEvent.objects.get()
     assert event.message == "disk is at 94%"
@@ -133,6 +144,7 @@ def test_an_exception_logged_carries_its_traceback():
         raise KeyError("missing")
     except KeyError:
         logging.getLogger("some.host.module").exception("lookup failed")
+    assert flush() is True
 
     assert "KeyError" in ErrorEvent.objects.get().trace
 
@@ -145,6 +157,7 @@ def test_below_the_level_nothing_is_captured():
     finally:
         logger.setLevel(logging.NOTSET)
 
+    assert flush() is True
     assert ErrorEvent.objects.count() == 0
 
 
@@ -152,6 +165,7 @@ def test_this_package_is_never_captured_from_itself():
     """Otherwise a failure to report an alert logs an error which becomes an
     alert which fails to report, forever."""
     logging.getLogger("stapel_alerts.transport").error("owner unreachable")
+    assert flush() is True
 
     assert ErrorEvent.objects.count() == 0
 
@@ -201,10 +215,12 @@ def test_a_5xx_is_captured_and_a_400_is_not():
 
     # DRF turns this into a 400 — the API working, not a bug.
     assert alerts_exception_handler(ValidationError("nope"), {"request": _Request()}) is not None
+    assert flush() is True
     assert ErrorEvent.objects.count() == 0
 
     # Anything DRF cannot answer is a 500.
     assert alerts_exception_handler(RuntimeError("kaboom"), {"request": _Request()}) is None
+    assert flush() is True
     event = ErrorEvent.objects.get()
     assert event.request_path == "/billing/api/v1/subscription"
     assert event.kind == "exception"
@@ -213,6 +229,7 @@ def test_a_5xx_is_captured_and_a_400_is_not():
 def test_5xx_capture_can_be_switched_off(settings):
     settings.STAPEL_ALERTS = {"SERVICE": "svc-test", "CAPTURE_5XX": False, "RATE_LIMIT": 1000}
     assert capture_exception(_boom()) is False
+    assert flush() is True
     assert ErrorEvent.objects.count() == 0
 
 
@@ -224,6 +241,7 @@ def test_a_celery_task_failure_is_captured():
         name = "billing.charge_subscriptions"
 
     on_task_failure(sender=_Task(), task_id="abc-123", exception=_boom("charge failed"))
+    assert flush() is True
 
     event = ErrorEvent.objects.get()
     assert event.context["task"] == "billing.charge_subscriptions"
@@ -248,6 +266,7 @@ def test_a_dlq_park_is_an_alert_by_construction():
             reason="handler",
             exc_info=sys.exc_info(),
         )
+    assert flush() is True
 
     event = ErrorEvent.objects.get()
     assert event.kind == "dlq"
@@ -261,6 +280,7 @@ def test_a_dlq_park_is_an_alert_by_construction():
 
 def test_an_unprocessable_task_ledger_record_is_the_same_input():
     on_bus_event_parked(topic="task.transcribe", event=None, reason="unprocessable")
+    assert flush() is True
 
     event = ErrorEvent.objects.get()
     assert event.kind == "dlq"
@@ -284,6 +304,7 @@ def test_a_park_reaches_the_store_through_the_core_signal_when_core_has_one():
     bus_event_parked.send(
         sender=None, topic="a.topic", event=_Event(), reason="handler", exc_info=None
     )
+    assert flush() is True
 
     assert ErrorEvent.objects.get().kind == "dlq"
 
@@ -301,6 +322,7 @@ def test_a_park_on_a_core_without_the_signal_is_caught_by_the_log_handler(monkey
         raise ValueError("handler blew up")
     except ValueError:
         record_parked("workspace.personal.created", _Event(), reason="handler")
+    assert flush() is True
 
     event = ErrorEvent.objects.filter(kind="log").first()
     assert event is not None
@@ -326,6 +348,7 @@ def test_a_park_is_one_issue_whichever_input_caught_it():
         raise ValueError("handler blew up")
     except ValueError:
         record_parked("workspace.personal.created", _Event(), reason="handler")
+    assert flush() is True
 
     assert Issue.objects.count() == 1
     assert ErrorEvent.objects.get().kind == ("dlq" if structured else "log")
@@ -334,6 +357,7 @@ def test_a_park_is_one_issue_whichever_input_caught_it():
 def test_dlq_capture_can_be_switched_off(settings):
     settings.STAPEL_ALERTS = {"SERVICE": "svc-test", "CAPTURE_DLQ": False, "RATE_LIMIT": 1000}
     on_bus_event_parked(topic="a.topic", event=_Event(), reason="handler")
+    assert flush() is True
     assert ErrorEvent.objects.count() == 0
 
 
@@ -360,6 +384,7 @@ def test_a_comm_handler_failure_is_reported_without_changing_delivery():
 
         # Delivery's own contract is untouched: the errors still come back.
         assert len(errors) == 1
+        assert flush() is True
         # One issue, not two: core also logs the failure at ERROR, and the
         # structured input supersedes that line.
         assert Issue.objects.count() == 1
@@ -395,4 +420,5 @@ def test_a_celery_worker_that_rebuilds_the_root_logger_keeps_the_handler():
 
     assert any(isinstance(h, AlertsLogHandler) for h in root.handlers)
     logging.getLogger("acme.sweep").error("invariant violated: 3 rows")
+    assert flush() is True
     assert ErrorEvent.objects.filter(message__contains="invariant violated").exists()

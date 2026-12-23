@@ -250,3 +250,75 @@ def test_a_redelivery_after_the_ledger_window_is_stored_again(wire):
     released["yes"] = True
     drain()
     assert stored_messages().count("buffered-long") == 2
+
+
+@pytest.mark.postgres
+def test_a_new_event_behind_a_lagging_id_sequence_is_held_not_a_duplicate(wire):
+    """A data-only restore or a replication switchover leaves the ledger's id
+    sequence behind its rows: the insert then violates the PRIMARY KEY, not
+    ``(source, event_id)``. That is no duplicate; the event is held and
+    stored once the sequence has moved past the rows."""
+    from django.db import connection
+
+    old = [transport.wire_event({"event_id": str(uuid.uuid4()), "message": f"old-{i}"}) for i in range(5)]
+    assert transport.deliver(old, respect_backoff=False) is True
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT setval(pg_get_serial_sequence('alerts_received_event', 'id'), "
+            "(SELECT MIN(id) FROM alerts_received_event), false)"
+        )
+
+    new = [transport.wire_event({"event_id": str(uuid.uuid4()), "message": f"new-{i}"}) for i in range(5)]
+    assert transport.deliver(new, respect_backoff=False) is False
+    assert not [m for m in stored_messages() if m.startswith("new-")]
+    assert sorted(e["message"] for e in transport.buffer.peek()) == [f"new-{i}" for i in range(5)]
+
+    # The failed inserts moved the sequence past the rows.
+    assert transport.deliver([], respect_backoff=False) is True
+    assert sorted(m for m in stored_messages() if m.startswith("new-")) == [f"new-{i}" for i in range(5)]
+    assert ReceivedEvent.objects.count() == 10
+
+
+def test_owner_mode_holds_its_captures_while_the_ledger_table_is_missing(settings):
+    """New code before ``migrate`` in a monolith: the store cannot write, and
+    the captures wait in the buffer instead of being lost."""
+    from django.db import connection
+
+    settings.STAPEL_ALERTS = {"SERVICE": "svc-owner", "RATE_LIMIT": 1000, "NOTIFY": "none"}
+    with connection.schema_editor() as editor:
+        editor.delete_model(ReceivedEvent)
+    try:
+        assert capture("before migrate") is True
+        assert stapel_alerts.flush(3) is False
+        assert [e["message"] for e in transport.buffer.peek()] == ["before migrate"]
+        assert transport.buffer.down_since is not None
+    finally:
+        with connection.schema_editor() as editor:
+            editor.create_model(ReceivedEvent)
+    drain()
+    assert stored_messages() == ["before migrate"]
+
+
+def test_owner_mode_holds_one_event_it_cannot_store_beside_stored_ones(settings, monkeypatch):
+    settings.STAPEL_ALERTS = {
+        "SERVICE": "svc-owner", "RATE_LIMIT": 1000, "NOTIFY": "none", "RETRY_BACKOFF": [],
+    }
+    from stapel_alerts import services
+
+    real = services.record
+
+    def _record(**kwargs):
+        if kwargs.get("message") == "flaky":
+            raise RuntimeError("lock timeout")
+        return real(**kwargs)
+
+    monkeypatch.setattr(services, "record", _record)
+    events = [transport.wire_event({"event_id": str(uuid.uuid4()), "message": m})
+              for m in ("before", "flaky", "after")]
+    assert transport.deliver(events, respect_backoff=False) is False
+    assert sorted(stored_messages()) == ["after", "before"]
+    assert [e["message"] for e in transport.buffer.peek()] == ["flaky"]
+    assert transport.buffer.down_since is None
+    monkeypatch.setattr(services, "record", real)
+    assert transport.deliver([], respect_backoff=False) is True
+    assert sorted(stored_messages()) == ["after", "before", "flaky"]

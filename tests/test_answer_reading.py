@@ -132,3 +132,10 @@ def test_read_answer_reads_both_lists():
     }
     answer = transport._read_answer(207, _Answer(207, json.dumps(body).encode()))
     assert answer.refused == {"a": "invalid"} and answer.retry == {"b": "rejected"}
+
+
+@pytest.mark.parametrize("schema", [True, False, "1", 1.0, None, [1]])
+def test_a_schema_that_is_not_an_int_states_no_schema(schema):
+    body = {"accepted": 1, "schema": schema, "refused_events": [], "retry_events": []}
+    answer = transport._read_answer(207, _Answer(207, json.dumps(body).encode()))
+    assert answer is not None and answer.schema is None

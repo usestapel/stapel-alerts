@@ -164,9 +164,11 @@ DEFAULTS = {
     # An event the owner keeps refusing one by one while it stores others (a
     # host serializer's "rejected", a proxy's 413 on it alone) is parked —
     # taken out of the retry loop and named once in a digest — after this
-    # many such attempts AND this many minutes since the first. 0: never.
+    # many such attempts AND this many minutes since the first. Such an event
+    # goes again on its own RETRY_BACKOFF step, so attempts are spaced; with
+    # an empty RETRY_BACKOFF only the minutes bound spaces them. 0: never.
     "PARK_AFTER_ATTEMPTS": 20,
-    "PARK_AFTER_MINUTES": 60,
+    "PARK_AFTER_MINUTES": 1440,
     # "async" (default): capture() appends to a bounded queue and returns; one
     # daemon thread per process delivers, in owner and reporter mode alike.
     # "sync": deliver in the caller's thread (one attempt, backoff as state —

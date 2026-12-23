@@ -9,6 +9,7 @@ import pytest
 import stapel_alerts
 from stapel_alerts import _delivery, transport
 from stapel_alerts._capture import capture
+from stapel_alerts.models import ErrorEvent
 from stapel_alerts.serializers import MAX_BATCH
 
 
@@ -179,15 +180,20 @@ def test_flush_is_false_when_the_owner_store_failed(settings, monkeypatch):
     def _broken(**kwargs):
         raise RuntimeError("the database is gone")
 
+    real = services.record
     monkeypatch.setattr(services, "record", _broken)
 
     assert capture("not stored") is True
-    # The worker finishes the failed batch BEFORE flush() is called: queue,
-    # flag and buffer are all empty by then, and flush must still say no.
+    # The worker finishes the failed batch BEFORE flush() is called, and
+    # flush must still say no.
     assert _delivery.wait_idle(2) is True
     assert stapel_alerts.flush(2) is False
-    # A failure is reported by the first flush after it, once.
+    # The event is held, as a reporter holds it: still no.
+    assert stapel_alerts.flush(2) is False
+    assert len(transport.buffer) == 1
+    monkeypatch.setattr(services, "record", real)
     assert stapel_alerts.flush(2) is True
+    assert ErrorEvent.objects.get().message == "not stored"
 
 
 @pytest.mark.django_db

@@ -197,7 +197,7 @@ def test_flush_says_false_while_held_and_true_once_parked(wire, settings, monkey
 def test_the_defaults_are_bounded():
     from stapel_alerts.conf import DEFAULTS
 
-    assert DEFAULTS["PARK_AFTER_ATTEMPTS"] > 1 and DEFAULTS["PARK_AFTER_MINUTES"] >= 10
+    assert DEFAULTS["PARK_AFTER_ATTEMPTS"] == 20 and DEFAULTS["PARK_AFTER_MINUTES"] == 1440
 
 
 def test_one_slow_hour_does_not_park(wire, settings, monkeypatch, clock, dropped):
@@ -246,3 +246,190 @@ def test_the_retry_state_holds_only_events_still_held(wire, settings, monkeypatc
     monkeypatch.setattr(views.ReportView, "request_serializer_class", ReportSerializer)
     assert transport.deliver([_payload("good-x")], respect_backoff=False) is True
     assert transport.buffer.held == {}
+
+
+def _backoff(settings, steps):
+    settings.STAPEL_ALERTS = {**settings.STAPEL_ALERTS, "RETRY_BACKOFF": steps}
+
+
+def _carried(wire, since, message):
+    import json
+
+    return sum(
+        1 for body in wire.bodies[since:] for e in json.loads(body)["events"] if e["message"] == message
+    )
+
+
+def test_a_burst_after_a_quiet_hour_is_one_attempt(wire, settings, monkeypatch, clock, dropped):
+    """Attempts count only when spaced by RETRY_BACKOFF: nineteen captures in
+    one instant send the held event once, so they are one attempt."""
+    _bounds(settings, attempts=20, minutes=60)
+    _backoff(settings, [1, 5, 30])
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison"), _payload("g")], respect_backoff=False)
+    clock["t"] += 3601
+    since = len(wire.bodies)
+    for i in range(19):
+        transport.deliver([_payload(f"g{i}")], respect_backoff=False)
+    assert dropped == [] and _held() == ["poison"]
+    assert _carried(wire, since, "poison") == 1
+    assert len([m for m in stored_messages() if m.startswith("g")]) == 20
+
+
+def test_held_events_go_again_on_the_retry_schedule_not_with_every_capture(
+    wire, settings, monkeypatch, clock
+):
+    import json
+
+    _bounds(settings, attempts=20, minutes=1440)
+    _backoff(settings, [1, 5, 30])
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    poison = [_payload(f"poison-{i}") for i in range(150)]
+    transport.deliver([_payload("g"), *poison], respect_backoff=False)
+    since = len(wire.bodies)
+    for i in range(20):
+        transport.deliver([_payload(f"g{i}")], respect_backoff=False)
+    bodies = wire.bodies[since:]
+    # Healthy events are not delayed, and the held ones wait for their step.
+    assert len(bodies) == 20
+    assert sum(len(json.loads(b)["events"]) for b in bodies) == 20
+    assert len([m for m in stored_messages() if m.startswith("g")]) == 21
+    assert len(_held()) == 150 and transport.buffer.down_since is None
+
+    clock["t"] += 1
+    since = len(wire.bodies)
+    transport.deliver([_payload("g-after")], respect_backoff=False)
+    assert all(_carried(wire, since, f"poison-{i}") == 1 for i in range(150))
+    # The next step is 5 s: one second later they wait again.
+    clock["t"] += 1
+    since = len(wire.bodies)
+    transport.deliver([_payload("g-after-2")], respect_backoff=False)
+    assert _carried(wire, since, "poison-0") == 0
+
+
+def test_the_attempt_bound_needs_the_schedule_to_pass(wire, settings, monkeypatch, clock, dropped):
+    """The 20th attempt on [1, 5, 30] comes 1 + 5 + 17 x 30 s after the first
+    at the earliest, however often events are captured."""
+    _bounds(settings, attempts=20, minutes=1)
+    _backoff(settings, [1, 5, 30])
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison"), _payload("g")], respect_backoff=False)
+    clock["t"] += 120
+    for i in range(400):
+        clock["t"] += 1
+        transport.deliver([_payload(f"g{i}")], respect_backoff=False)
+    assert dropped == [] and _held() == ["poison"]
+    clock["t"] += 1 + 5 + 18 * 30
+    for i in range(30):
+        clock["t"] += 30
+        transport.deliver([_payload(f"h{i}")], respect_backoff=False)
+    assert dropped == [("parked_rejected", 1.0)]
+
+
+def test_zero_minutes_never_parks(wire, settings, monkeypatch, clock, dropped):
+    _bounds(settings, attempts=2, minutes=0)
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison-1"), _payload("good")], respect_backoff=False)
+    for i in range(10):
+        clock["t"] += 3600
+        transport.deliver([_payload(f"good-{i}")], respect_backoff=False)
+    assert _held() == ["poison-1"] and dropped == []
+
+
+def test_zero_attempts_never_parks(wire, settings, monkeypatch, clock, dropped):
+    _bounds(settings, attempts=0, minutes=1)
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison-1"), _payload("good")], respect_backoff=False)
+    for i in range(10):
+        clock["t"] += 3600
+        transport.deliver([_payload(f"good-{i}")], respect_backoff=False)
+    assert _held() == ["poison-1"] and dropped == []
+
+
+def test_an_attempt_with_a_chunk_refused_whole_does_not_count(
+    wire, settings, monkeypatch, clock, dropped
+):
+    _bounds(settings, attempts=2, minutes=1)
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison"), _payload("good")], respect_backoff=False)
+    clock["t"] += 120
+    # The first chunk is stored around the poison; the second is refused whole.
+    wire.plan = ["ok", 503]
+    transport.deliver([_payload(f"good-{i}") for i in range(MAX_BATCH)], respect_backoff=False)
+    assert dropped == [] and "poison" in _held()
+    assert transport.buffer.down_since is not None
+
+
+def test_the_parking_digest_is_kept_until_the_channel_takes_it(
+    wire, settings, monkeypatch, clock
+):
+    from stapel_alerts import fallback
+
+    answers = [False, True]
+    sent = []
+
+    real = fallback.notify
+
+    def _notify(subject, body):
+        if not subject.startswith("alerts: "):
+            return real(subject, body)
+        sent.append((subject, body))
+        return answers.pop(0) if answers else True
+
+    monkeypatch.setattr(fallback, "notify", _notify)
+    _bounds(settings, attempts=1, minutes=1, fallback=0)
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison-1"), _payload("good-0")], respect_backoff=False)
+    clock["t"] += 120
+    transport.deliver([_payload("good-1")], respect_backoff=False)
+    assert len(sent) == 1 and "poison-1" in sent[0][1]
+    transport.deliver([_payload("good-2")], respect_backoff=False)
+    assert len(sent) == 2 and "parked 1 event(s)" in sent[1][0] and "poison-1" in sent[1][1]
+    transport.deliver([_payload("good-3")], respect_backoff=False)
+    assert len(sent) == 2
+
+
+def test_the_parking_digest_lists_ten_and_counts_all(wire, settings, monkeypatch, clock, digests):
+    _bounds(settings, attempts=1, minutes=1, fallback=0)
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([*(_payload(f"poison-{i}") for i in range(15)), _payload("good-0")],
+                      respect_backoff=False)
+    clock["t"] += 120
+    transport.deliver([_payload("good-1")], respect_backoff=False)
+    assert len(digests) == 1
+    subject, body = digests[0]
+    assert "parked 15 event(s)" in subject
+    assert sum(1 for line in body.splitlines() if line.startswith("(rejected)")) == 10
+    assert "and 5 more" in body
+
+
+def test_an_event_waiting_for_its_step_stays_held_beside_a_new_refusal(
+    wire, settings, monkeypatch, clock
+):
+    _bounds(settings, attempts=20, minutes=1440)
+    _backoff(settings, [30])
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    transport.deliver([_payload("poison-a"), _payload("good-0")], respect_backoff=False)
+    clock["t"] += 1
+    # poison-a waits for its step while poison-b is refused beside good-1.
+    transport.deliver([_payload("poison-b"), _payload("good-1")], respect_backoff=False)
+    assert _held() == ["poison-a", "poison-b"]
+
+
+def test_a_second_parking_digest_waits_for_the_interval(
+    wire, settings, monkeypatch, clock, digests
+):
+    _bounds(settings, attempts=1, minutes=1, fallback=10)
+    monkeypatch.setattr(views.ReportView, "request_serializer_class", _RejectsPoisonReport)
+    wall = {"t": 5000.0}
+    monkeypatch.setattr(transport.time, "monotonic", lambda: wall["t"])
+    transport.deliver([_payload("poison-first"), _payload("good-0")], respect_backoff=False)
+    clock["t"] += 120
+    transport.deliver([_payload("good-1")], respect_backoff=False)
+    transport.deliver([_payload("poison-second"), _payload("good-2")], respect_backoff=False)
+    clock["t"] += 120
+    transport.deliver([_payload("good-3")], respect_backoff=False)
+    assert len(digests) == 1 and "poison-first" in digests[0][1]
+    wall["t"] += 10 * 60
+    transport.deliver([_payload("good-4")], respect_backoff=False)
+    assert len(digests) == 2 and "poison-second" in digests[1][1]

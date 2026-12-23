@@ -12,8 +12,9 @@ be unavailable:
 1. **in-process** (owner mode) — a function call into ``services.record``.
 2. **HTTP** (reporter mode) — ``POST {OWNER_URL}/alerts/api/v1/report`` with
    ``X-Service-Key``, one attempt per delivery.
-3. **buffer + fallback** — when the owner cannot be reached, the payload is
-   held in a bounded in-memory buffer and retried on the ``RETRY_BACKOFF``
+3. **buffer + fallback** — when the owner cannot be reached (in owner mode:
+   when the local store cannot write it), the payload is held in a bounded
+   in-memory buffer and retried on the ``RETRY_BACKOFF``
    schedule (or with the next event); once the owner has been down for
    ``FALLBACK_AFTER_MINUTES``, the buffer is digested to the NOTIFY seam
    (Telegram by default), so a dead alert store is loud instead of silent.
@@ -97,7 +98,7 @@ class _Buffer:
         self.attempt_stored: bool = False
         self.kept_reasons: dict = {}
         #: Events held one by one beside stored ones: ``_held_key`` →
-        #: ``[first held at (_clock), attempts]``.
+        #: ``[first held at, attempts, next attempt at]`` (``_clock``).
         self.held: dict = {}
         #: Events parked, not yet in a digest.
         self.parked_pending: int = 0
@@ -189,8 +190,42 @@ def send(payload: dict) -> bool:
 def deliver(payloads: list[dict], *, respect_backoff: bool) -> bool:
     """Route *payloads* to the store this process is configured for."""
     if resolve_mode() == "owner":
-        return _store_locally(payloads)
+        return _store(payloads, respect_backoff=respect_backoff)
     return _report(payloads, respect_backoff=respect_backoff)
+
+
+def _store(payloads: list[dict], *, respect_backoff: bool) -> bool:
+    """Owner mode: store in process; what the store cannot write now is held
+    and retried as a reporter holds what its owner did not store (a missing
+    table before ``migrate``, a database restarting)."""
+    from ._delivery import _clock
+    from .conf import alerts_settings
+
+    maximum = int(alerts_settings.BUFFER_MAX)
+    with _report_lock:
+        _hold(payloads, maximum)
+        if respect_backoff and _clock() < buffer.next_attempt_at:
+            return False
+        batch = buffer.drain()
+        due, waiting = _due(batch)
+        buffer.kept_reasons = {}
+        buffer.last_cause = None
+        failed = []
+        for payload in due:
+            if not _store_locally([payload]):
+                failed.append(payload)
+                _note_reason(payload, "store_failed")
+        buffer.attempt_stored = len(failed) < len(due)
+        buffer.attempt_whole = False
+        if failed:
+            buffer.last_cause = (
+                f"the local alert store did not store {len(failed)} event(s); held for retry"
+            )
+        delivered = _dispose(batch, due, failed, waiting, maximum)
+    _maybe_digest_parked()
+    if not delivered:
+        _maybe_fallback()
+    return delivered
 
 
 def _store_locally(payloads: list[dict]) -> bool:
@@ -259,30 +294,54 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
             return False
 
         batch = buffer.drain()
-        undelivered = _send(batch, MAX_BATCH)
-        if not undelivered:
-            _mark_up()
-            delivered = True
-        elif buffer.attempt_stored and not buffer.attempt_whole:
-            # Only events kept one by one, beside events this receiver
-            # stored: the owner is up, nothing waits for a backoff, and an
-            # event it keeps refusing is parked once its bounds are spent.
-            _mark_up()
-            for item in _park_overdue(undelivered):
-                buffer.push(item, maximum)
-            delivered = False
-        else:
-            for item in undelivered:
-                buffer.push(item, maximum)
-            _mark_down()
-            _schedule_retry()
-            delivered = False
-        _forget_released()
+        due, waiting = _due(batch)
+        undelivered = _send(due, MAX_BATCH) if due else []
+        delivered = _dispose(batch, due, undelivered, waiting, maximum)
     _maybe_digest_refused()
     _maybe_digest_parked()
     if not delivered:
         _maybe_fallback()
     return delivered
+
+
+def _due(batch: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split *batch* into the events to attempt now and the events held one
+    by one whose next step of ``RETRY_BACKOFF`` has not come yet."""
+    from ._delivery import _clock
+
+    now = _clock()
+    due, waiting = [], []
+    for event in batch:
+        state = buffer.held.get(_held_key(event))
+        (waiting if state is not None and now < state[2] else due).append(event)
+    return due, waiting
+
+
+def _dispose(batch, due, undelivered, waiting, maximum: int) -> bool:
+    """Put back what is still held, in the order of *batch*, and move the
+    owner's state. True when nothing is held."""
+    if not due:
+        keep = waiting
+    elif not undelivered:
+        _mark_up()
+        keep = waiting
+    elif buffer.attempt_stored and not buffer.attempt_whole:
+        # Only events kept one by one, beside events this store took: the
+        # owner is up and healthy events wait for no backoff. Each kept event
+        # goes again on its own step of RETRY_BACKOFF and is parked once its
+        # bounds are spent.
+        _mark_up()
+        keep = _park_overdue(undelivered) + waiting
+    else:
+        _mark_down()
+        _schedule_retry()
+        keep = undelivered + waiting
+    kept = {id(event) for event in keep}
+    for item in batch:
+        if id(item) in kept:
+            buffer.push(item, maximum)
+    _forget_released()
+    return not keep
 
 
 def _send(batch: list[dict], chunk_size: int) -> list[dict]:
@@ -539,10 +598,13 @@ def _note_reason(event: dict, reason: str) -> None:
 
 
 def _park_overdue(kept: list[dict]) -> list[dict]:
-    """Count an attempt for each event kept one by one beside stored events;
-    park those past both bounds; return the rest, in order.
+    """Count an attempt for each event kept one by one beside stored events,
+    schedule its next one; park those past both bounds; return the rest, in
+    order.
 
-    Parked: out of the retry loop, counted
+    An event held this way goes again only on its own step of
+    ``RETRY_BACKOFF`` (``_due``), so its attempts are spaced by the
+    schedule. Parked: out of the retry loop, counted
     (``alerts_dropped_total{reason="parked_<reason>"}``) and named once in a
     digest. Only after ``PARK_AFTER_ATTEMPTS`` such attempts AND
     ``PARK_AFTER_MINUTES`` since the first, so neither a burst of captures
@@ -553,11 +615,13 @@ def _park_overdue(kept: list[dict]) -> list[dict]:
 
     attempts = int(alerts_settings.PARK_AFTER_ATTEMPTS or 0)
     minutes = float(alerts_settings.PARK_AFTER_MINUTES or 0)
+    backoff = [float(step) for step in (alerts_settings.RETRY_BACKOFF or [])]
     now = _clock()
     keep, parked = [], []
     for event in kept:
-        state = buffer.held.setdefault(_held_key(event), [now, 0])
+        state = buffer.held.setdefault(_held_key(event), [now, 0, now])
         state[1] += 1
+        state[2] = now + (backoff[min(state[1], len(backoff)) - 1] if backoff else 0.0)
         if attempts > 0 and minutes > 0 and state[1] >= attempts and now - state[0] >= minutes * 60:
             parked.append(event)
         else:
@@ -753,7 +817,8 @@ def _maybe_digest_refused() -> None:
 def _maybe_digest_parked() -> None:
     """Name parked events in a digest to the NOTIFY seam, each in one: the
     first at once, later ones at most once per ``FALLBACK_AFTER_MINUTES``
-    with the count carried."""
+    with the count carried. Lists the last ten, counts all; cleared only
+    once the channel took it."""
     from .conf import alerts_settings
     from .fallback import notify
 
@@ -770,7 +835,12 @@ def _maybe_digest_parked() -> None:
         f"kept refusing while it stored others ({reasons}); they are not sent again"
     )
     lines = [f"({reason}) {_digest_line(event)}" for reason, event in buffer.parked_recent]
-    notify(subject, "\n".join([subject, ""] + lines))
+    unlisted = buffer.parked_pending - len(lines)
+    if unlisted > 0:
+        lines.append(f"... and {unlisted} more")
+    if not notify(subject, "\n".join([subject, ""] + lines)):
+        # Kept, with the count, for the next attempt.
+        return
     buffer.last_parked_digest = now
     buffer.parked_pending = 0
     buffer.parked_reasons = {}

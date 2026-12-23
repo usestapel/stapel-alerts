@@ -291,6 +291,24 @@ class _Repr:
                 self.render(v, depth + 1)
         self.emit("}")
 
+    def _pairs(self, items, depth: int) -> None:
+        """``[(k, v), ...]``, each value masked by its key as in a dict."""
+        from .transport import _key
+
+        self.emit("[")
+        for index, (k, v) in enumerate(items):
+            if index:
+                self.emit(", ")
+            self.emit("(")
+            self.render(k, depth + 1)
+            self.emit(", ")
+            if is_secret_key(_key(k), self.secret):
+                self.masked(v)
+            else:
+                self.render(v, depth + 1)
+            self.emit(")")
+        self.emit("]")
+
     def _container(self, value, depth: int, kind: str) -> None:
         from .transport import _key
 
@@ -307,7 +325,7 @@ class _Repr:
             if sys.version_info >= (3, 12):
                 self._mapping(items, depth)
             else:
-                self._items(items, "[", "]", depth)
+                self._pairs(items, depth)
             self.emit(")")
             return
         if kind == "defaultdict":

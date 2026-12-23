@@ -72,6 +72,12 @@ FINGERPRINTS_052 = {
 #: does this release.
 FINGERPRINTS_052_PY311 = {
     "log_ordered_dict_argument": "c235c04699c3e4a9e2db1a481d64a1e8b52c39b68abca161461090f073b48d77",
+}
+
+#: On 3.11 0.5.2 printed ``OrderedDict([('password', 'hunter2')])``: a pair,
+#: which the normaliser does not read as a payload value, so the secret
+#: itself was hashed there (on 3.12+ it is a dict and was not).
+CHANGED_PY311 = {
     "log_secret_ordered_dict_argument": "cd7af700218e5f098761cdf3f69a7e84e932f86d59c190b262f5027898e14175",
 }
 
@@ -111,9 +117,13 @@ def test_the_fingerprint_is_the_one_0_5_2_took(name, settings):
     import sys
 
     expected = FINGERPRINTS_052[name]
+    issue, event = _run(name, settings)
+    if sys.version_info < (3, 12) and name in CHANGED_PY311:
+        assert issue.fingerprint != CHANGED_PY311[name]
+        assert SECRET not in event.message and SECRET not in event.trace
+        return
     if sys.version_info < (3, 12):
         expected = FINGERPRINTS_052_PY311.get(name, expected)
-    issue, event = _run(name, settings)
     assert issue.fingerprint == expected, event.message
     assert SECRET not in event.message and SECRET not in event.trace
 

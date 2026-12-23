@@ -129,7 +129,7 @@ hides a live bug behind one marked fixed, and that failure is silent.
 - **Ownership is read from what the process serves, not from URLs.**
   `checks.serves_report_endpoint()` walks `ROOT_URLCONF` for `ReportView`;
   a process that serves it and resolves as a reporter under `MODE="auto"` is
-  boot error `E003`. The receiver also logs once when events arrive claiming
+  boot warning `W004` (an error from the next minor). The receiver also logs once when events arrive claiming
   its own `SERVICE`. Do not "detect" self-posting by comparing `OWNER_URL`
   with the host's own address.
 - **The alert tables are copies, not CDN claim holders.** `Issue` and

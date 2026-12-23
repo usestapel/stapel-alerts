@@ -9,10 +9,10 @@ from django.core.checks import Error, Warning, register
 
 E_NO_SERVICE = "stapel_alerts.E001"
 E_REPORTER_NO_KEY = "stapel_alerts.E002"
-E_OWNER_RESOLVES_AS_REPORTER = "stapel_alerts.E003"
 W_NO_FALLBACK = "stapel_alerts.W001"
 W_OWNER_URL_IN_OWNER_MODE = "stapel_alerts.W002"
 W_WATCHDOG_NOT_SCHEDULED = "stapel_alerts.W003"
+W_OWNER_RESOLVES_AS_REPORTER = "stapel_alerts.W004"
 
 
 @register()
@@ -38,16 +38,18 @@ def check_alerts_configuration(app_configs, **kwargs):
     auto = (alerts_settings.MODE or "auto").lower() not in ("owner", "reporter")
     if mode == "reporter" and auto and serves_report_endpoint():
         issues.append(
-            Error(
+            # A Warning in this minor; an Error from the next one.
+            Warning(
                 "This process serves the alerts report endpoint (it is the "
                 'alerts owner), but MODE is "auto" and OWNER_URL is set, so it '
                 "resolves as a REPORTER: its own alerts go over HTTP to "
                 "OWNER_URL instead of into its store, and the GDPR provider for "
                 "the rows it holds is not registered.",
-                hint='Set STAPEL_ALERTS["MODE"] = "owner" in this service. '
-                "An OWNER_URL inherited from a shared fleet environment is the "
-                "usual cause.",
-                id=E_OWNER_RESOLVES_AS_REPORTER,
+                hint='Set STAPEL_ALERTS["MODE"] = "owner" explicitly in this '
+                "service. An OWNER_URL inherited from a shared fleet environment "
+                "is the usual cause. This check becomes an error in the next "
+                "minor release.",
+                id=W_OWNER_RESOLVES_AS_REPORTER,
             )
         )
 
@@ -184,9 +186,9 @@ __all__ = [
     "check_watchdog_is_scheduled",
     "E_NO_SERVICE",
     "E_REPORTER_NO_KEY",
-    "E_OWNER_RESOLVES_AS_REPORTER",
     "serves_report_endpoint",
     "W_NO_FALLBACK",
     "W_OWNER_URL_IN_OWNER_MODE",
     "W_WATCHDOG_NOT_SCHEDULED",
+    "W_OWNER_RESOLVES_AS_REPORTER",
 ]

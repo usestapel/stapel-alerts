@@ -413,7 +413,7 @@ def _notice_own_reports(events: list) -> None:
             'and MODE is "auto", so it posts its alerts to itself over HTTP. '
             'Set STAPEL_ALERTS["MODE"] = "owner" here (system check %s).',
             own,
-            "stapel_alerts.E003",
+            "stapel_alerts.W004",
         )
 
 

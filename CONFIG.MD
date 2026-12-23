@@ -28,7 +28,7 @@ STAPEL_ALERTS = {
 
 | key | default | what it decides |
 |---|---|---|
-| `MODE` | `"auto"` | `owner` / `reporter`; `auto` = reporter iff `OWNER_URL` is set. An owner whose env carries the fleet's `OWNER_URL` must say `"owner"` (boot error `stapel_alerts.E003`) |
+| `MODE` | `"auto"` | `owner` / `reporter`; `auto` = reporter iff `OWNER_URL` is set. An owner whose env carries the fleet's `OWNER_URL` must say `"owner"` (boot warning `stapel_alerts.W004`; an error from the next minor) |
 | `SERVICE` | `""` | this service's name in the tracker. Empty is a boot **error** |
 | `OWNER_URL` | `""` | where the owner lives; `/alerts/api/v1/report` is appended |
 | `SERVICE_KEY` | `""` | the per-service key, shown once at creation |

@@ -8,7 +8,6 @@ notifications run after the commit, never under the lock.
 """
 import json
 import threading
-import time
 import uuid
 
 import pytest
@@ -116,13 +115,29 @@ def test_the_ledger_row_and_the_event_commit_together(wire, monkeypatch):
 @pytest.mark.parametrize("atomic", [False, True], ids=["atomic-off", "atomic-on"])
 def test_opposite_order_batches_over_two_issues_neither_deadlock_nor_wait(wire, settings, atomic):
     """Two workers, 60-event batches over two issues in opposite order, ten
-    rounds: every event stored, none named for retry, every request well
-    inside the reporter's TIMEOUT_SECONDS."""
+    rounds: every event stored, none named for retry, no lock waited for as
+    long as the reporter's TIMEOUT_SECONDS.
+
+    The wait is bounded in the database, not by a wall clock: every request's
+    connection runs with ``lock_timeout`` at TIMEOUT_SECONDS, so a deadlock
+    (``deadlock_timeout``, 1 s) or a lock held for a batch fails its event
+    into ``retry_events``, while a slow machine only makes requests slower."""
+    from django.db.backends.signals import connection_created
+
+    from stapel_alerts.conf import alerts_settings
+
+    bound_ms = int(float(alerts_settings.TIMEOUT_SECONDS) * 1000)
+
+    def _bound_lock_waits(sender, connection, **kwargs):
+        with connection.cursor() as cursor:
+            cursor.execute(f"SET lock_timeout = {bound_ms}")
+
     for conn in connections.all():
         conn.settings_dict["ATOMIC_REQUESTS"] = atomic
+    connection_created.connect(_bound_lock_waits)
     try:
         wire.post(json.dumps({"events": [_event("alpha"), _event("beta")]}).encode())
-        sent, retries, slowest = 2, 0, 0.0
+        sent, retries = 2, 0
         for _ in range(10):
             a = [_event("alpha") for _ in range(30)] + [_event("beta") for _ in range(30)]
             b = [_event("beta") for _ in range(30)] + [_event("alpha") for _ in range(30)]
@@ -133,8 +148,7 @@ def test_opposite_order_batches_over_two_issues_neither_deadlock_nor_wait(wire, 
             def run(name, events):
                 try:
                     barrier.wait(5)
-                    started = time.monotonic()
-                    out[name] = (wire.post(json.dumps({"events": events}).encode()), time.monotonic() - started)
+                    out[name] = wire.post(json.dumps({"events": events}).encode())
                 finally:
                     connections.close_all()
 
@@ -144,16 +158,13 @@ def test_opposite_order_batches_over_two_issues_neither_deadlock_nor_wait(wire, 
             for thread in threads:
                 thread.join(60)
             assert set(out) == {"a", "b"}
-            for (status, content), took in out.values():
+            for status, content in out.values():
                 assert status == 202, content
                 retries += len(json.loads(content).get("retry_events") or [])
-                slowest = max(slowest, took)
         assert retries == 0
         assert ErrorEvent.objects.count() == sent
         assert Issue.objects.aggregate(n=Sum("count"))["n"] == sent
-        from stapel_alerts.conf import alerts_settings
-
-        assert slowest < float(alerts_settings.TIMEOUT_SECONDS), slowest
     finally:
+        connection_created.disconnect(_bound_lock_waits)
         for conn in connections.all():
             conn.settings_dict["ATOMIC_REQUESTS"] = False

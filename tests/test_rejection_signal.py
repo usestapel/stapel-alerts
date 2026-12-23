@@ -20,12 +20,12 @@ import pytest
 from rest_framework import serializers
 
 import stapel_alerts
-from stapel_alerts import _delivery, transport, views
+from stapel_alerts import transport, views
 from stapel_alerts._capture import capture
 from stapel_alerts.models import ErrorEvent
 from stapel_alerts.serializers import ReportEventSerializer, ReportSerializer
 
-from .intake_harness import drain, stored_messages, wire_fixture  # noqa: F401 - fixture
+from .intake_harness import stored_messages, wire_fixture  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -88,6 +88,26 @@ def test_an_invalid_event_with_an_id_is_refused_alone(wire):
     ]
     assert (answer["accepted"], answer["refused"], answer["retry_events"]) == (2, 1, [])
     assert sorted(stored_messages()) == ["good-1", "good-2"]
+
+
+def test_a_refused_event_beside_a_store_failure_is_named_not_a_422(wire, monkeypatch):
+    """Nothing stored, but the answer names both: one refused for good, one
+    to send again. A 422 would hold both and name neither."""
+    real = views.record
+
+    def _record(**kwargs):
+        if kwargs["message"] == "flaky":
+            raise RuntimeError("lock timeout")
+        return real(**kwargs)
+
+    monkeypatch.setattr(views, "record", _record)
+    bad = _event("bad date", occurred_at="not-a-date")
+    flaky = _event("flaky")
+    status, content = wire.post(_body(bad, flaky))
+    assert status == 207, content
+    answer = json.loads(content)
+    assert [e["event_id"] for e in answer["refused_events"]] == [bad["event_id"]]
+    assert answer["retry_events"] == [{"event_id": flaky["event_id"], "reason": "store_failed"}]
 
 
 def test_an_invalid_event_without_an_id_still_refuses_the_batch(wire):
@@ -195,18 +215,13 @@ def test_a_store_failure_is_kept_and_sent_again(wire, monkeypatch):
         return real(**kwargs)
 
     monkeypatch.setattr(views, "record", _record)
-    # Held while nothing answers, so ONE attempt carries all three: the
-    # worker is idle after a flush (no retry timer), and the next flush is
-    # exactly one attempt.
-    wire.plan = lambda index, body: "down"
-    for message in ("before", "flaky", "after"):
-        assert capture(message) is True
-    assert stapel_alerts.flush(10) is False
-    assert _delivery.wait_idle(10)
-    wire.plan = lambda index, body: "ok"
-    assert stapel_alerts.flush(10) is False
+    # One attempt carries all three, in this thread.
+    events = [transport.wire_event({"event_id": str(uuid.uuid4()), "message": m})
+              for m in ("before", "flaky", "after")]
+    assert transport.deliver(events, respect_backoff=False) is False
+    assert sorted(stored_messages()) == ["after", "before"]
     assert [e["message"] for e in transport.buffer.peek()] == ["flaky"]
-    drain()
+    assert transport.deliver([], respect_backoff=False) is True
     assert sorted(stored_messages()) == ["after", "before", "flaky"]
 
 

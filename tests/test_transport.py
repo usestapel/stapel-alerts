@@ -131,6 +131,9 @@ def test_the_buffer_is_flushed_on_the_first_successful_report(settings, monkeypa
     posted = []
     monkeypatch.setattr(transport, "_post", lambda batch: posted.append(list(batch)) or True)
     capture(_boom("three"))
+    # Delivered now, but the two failed attempts since the last flush are
+    # reported — once.
+    assert flush() is False
     assert flush() is True
 
     # All three go up together, and the buffer is empty and the outage over.

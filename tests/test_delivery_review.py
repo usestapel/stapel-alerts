@@ -180,6 +180,32 @@ def test_flush_is_false_when_the_owner_store_failed(settings, monkeypatch):
     monkeypatch.setattr(services, "record", _broken)
 
     assert capture("not stored") is True
+    # The worker finishes the failed batch BEFORE flush() is called: queue,
+    # flag and buffer are all empty by then, and flush must still say no.
+    assert _delivery.wait_idle(2) is True
+    assert stapel_alerts.flush(2) is False
+    # A failure is reported by the first flush after it, once.
+    assert stapel_alerts.flush(2) is True
+
+
+@pytest.mark.django_db
+def test_flush_called_while_the_failing_batch_runs_is_false(settings, monkeypatch):
+    settings.STAPEL_ALERTS = {"SERVICE": "svc-owner", "RATE_LIMIT": 1000}
+    from stapel_alerts import services
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _broken(**kwargs):
+        entered.set()
+        release.wait(5)
+        raise RuntimeError("the database is gone")
+
+    monkeypatch.setattr(services, "record", _broken)
+
+    assert capture("not stored") is True
+    assert entered.wait(2)
+    threading.Timer(0.05, release.set).start()
     assert stapel_alerts.flush(2) is False
 
 

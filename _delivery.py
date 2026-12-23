@@ -78,6 +78,8 @@ class _State:
         self.cycles = 0
         #: Cycles whose delivery did not reach a store.
         self.failed_cycles = 0
+        #: ``failed_cycles`` as of the last flush() that reported on it.
+        self.failed_reported = 0
         self.last_drop_warning: float | None = None
         self.drops_since_warning = 0
 
@@ -312,9 +314,13 @@ def flush(timeout: float = 2.0) -> bool:
     """Deliver what is queued now; wait at most *timeout* seconds.
 
     Makes one attempt immediately, even inside a backoff window. Returns True
-    when everything reached a store and nothing is left queued or held for
-    retry; False on timeout or when a delivery failed (a reporter keeps the
-    events held and retries them on schedule).
+    when nothing is left queued or held for retry AND no delivery has failed
+    since the previous flush() that returned (or since the process started).
+    False on timeout, or when anything failed in that span — including a
+    batch the worker had already finished, failed, before this call. A
+    failure is reported by one flush(); a reporter keeps failed events held
+    and retries them on schedule, so its next flush() says False again while
+    they are held.
 
     For tests and short-lived processes. In owner mode the worker writes on
     its own database connection, so a test asserting rows after ``flush()``
@@ -328,12 +334,11 @@ def flush(timeout: float = 2.0) -> bool:
     deadline = time.monotonic() + max(timeout, 0.0)
     with state.cv:
         if not state.items and not state.busy and len(buffer) == 0:
-            return True
+            return _report_failures(state)
         _ensure_worker(state)
         if state.thread is None or not state.thread.is_alive():
             return False
         start = state.cycles
-        failed_before = state.failed_cycles
         state.force = True
         state.cv.notify_all()
         try:
@@ -345,8 +350,15 @@ def flush(timeout: float = 2.0) -> bool:
         finally:
             # A forced attempt the worker never got to is not owed later.
             state.force = False
-        failed = state.failed_cycles != failed_before
-    return not failed and len(buffer) == 0
+        ok = _report_failures(state)
+    return ok and len(buffer) == 0
+
+
+def _report_failures(state: _State) -> bool:
+    """True when no cycle failed since the last report. Caller holds cv."""
+    ok = state.failed_cycles == state.failed_reported
+    state.failed_reported = state.failed_cycles
+    return ok
 
 
 def wait_idle(timeout: float = 2.0) -> bool:

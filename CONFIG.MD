@@ -77,14 +77,14 @@ STAPEL_ALERTS = {
 | `BUFFER_MAX` | `500` | bounded buffer; oldest dropped, count kept |
 | `RETRY_BACKOFF` | `[1, 5, 30]` | after the Nth consecutive failure, no attempt for step N (the last repeats); the worker only accumulates meanwhile. `[]` = no timer, held events go with the next one |
 | `TIMEOUT_SECONDS` | `3.0` | per HTTP attempt |
-| `BATCH_MAX_BYTES` | `512000` | the largest `POST /report` body (beside the 100-event batch). A 413 halves it for the life of the process, down to 8192; a lone event bigger than the limit is sent as a cut copy (context, then trace and message), never dropped |
+| `BATCH_MAX_BYTES` | `512000` | the largest `POST /report` body (beside the 100-event batch). A 413 on several events halves the limit (floor 8192), and it doubles back after 8 delivered requests until it is this value again. An event is never cut for a learned limit: one refused alone with a 413 is held uncut (the fallback names it) while the rest go on. Only an event bigger than this value is sent as a cut copy (trace to what the store keeps, context, then trace, message and path halved), never dropped. Set it to a proxy's limit that will not change |
 
 ### Delivery
 
 | key | default | what it decides |
 |---|---|---|
 | `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`), and not the 0.4.1 behaviour: one attempt per capture, backoff as state (no sleeping retries), context copied, `occurred_at` added |
-| `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING. The other reasons: `buffer_full` (oldest evicted from the outage buffer), `refused_invalid` (the receiver refused the event by id) |
+| `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING. The other reasons: `buffer_full` (oldest evicted from the outage buffer), `refused_invalid` (the receiver refused the event by id with the library's own check, beside events it stored; also sent as a digest to `NOTIFY`) |
 | `FLUSH_ON_EXIT_SECONDS` | `2.0` | at interpreter exit and on Celery's `worker_process_shutdown`: one last attempt, no backoff, at most this long |
 
 Lost on process death: whatever is still queued when a process dies without

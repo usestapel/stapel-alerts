@@ -109,9 +109,17 @@ hides a live bug behind one marked fixed, and that failure is silent.
 - **`Service.authenticate` looks up by hash**, so the plaintext key never
   reaches a slow-query log. There is no code path that reads a key back.
 - **`services.record` is the only writer.** It does the duplicate check,
-  grouping, the regression flip, the event cap, the Sentry forward and the
-  post-commit hooks in one transaction. Creating an `Issue` or an
-  `ErrorEvent` directly skips all six.
+  grouping, the regression flip and the event cap in one transaction (the
+  ledger row and the event commit together), and queues the Sentry forward,
+  metrics, notifications and the comm fact for after the commit: no network
+  I/O runs under the issue lock. Creating an `Issue` or an `ErrorEvent`
+  directly skips all of it.
+- **`ReportView` is never inside `ATOMIC_REQUESTS`** (`ReportView.as_view`
+  marks it non-atomic on every database). Each event is its own
+  transaction, which locks at most one issue row, so the lock order is
+  trivially fixed and two batches over the same issues in opposite order
+  cannot deadlock or wait out a reporter's `TIMEOUT_SECONDS`. Do not wrap
+  the loop in one transaction.
 - **Intake is idempotent per `(source, event_id)`.** `capture()` mints the
   id; `record(event_id=..., source=...)` claims it in `ReceivedEvent` (its
   own table: the event cap and retention delete `ErrorEvent` rows while a
@@ -152,16 +160,19 @@ hides a live bug behind one marked fixed, and that failure is silent.
   receiver's `ReportEventSerializer` (`transport.wire_event`: no NUL, lone
   surrogate or non-finite number, non-blank vocabularies, a uuid or no
   `user_id`/`event_id`, a non-text value in a text field as its type
-  name). A request the receiver refuses as a whole (any 4xx, 5xx, no
-  answer) is held whole (backoff, fallback naming the HTTP status); never
-  drop on such a refusal — it does not say which event is bad, and an
-  outage or a misconfigured replica refuses healthy events too. Drop only
-  what a 2xx names in `refused_events` (and only ids in the chunk it
-  answers); keep what it names in `retry_events`. The receiver parses
-  `NaN` and repairs each event with `wire_event` before validating, so an
-  older reporter's held batch is accepted. A body is bounded by
-  `BATCH_MAX_BYTES`; a 413 halves the limit and re-sends, a lone
-  oversized event goes as a `fit_event` copy. The retry schedule is
+  name; every text field cut to the store's own column bound). A request
+  the receiver refuses as a whole (any 4xx, 5xx, no answer, a 2xx other
+  than a 202 or a 207 that reads whole with both lists) is held whole
+  (backoff, fallback naming the cause); never drop on such a refusal — it
+  does not say which event is bad, and an outage or a misconfigured
+  replica refuses healthy events too. See "The dropping rule" below. The
+  receiver parses `NaN` and repairs each event with `wire_event` before
+  validating, so an older reporter's held batch is accepted. A body is
+  bounded by `BATCH_MAX_BYTES`; a 413 on several events halves the limit
+  and re-sends, the learned limit doubles back after `RECOVER_AFTER`
+  delivered requests; an event refused alone with a 413 is held uncut
+  while the rest go on; only an event bigger than `BATCH_MAX_BYTES` itself
+  goes as a `fit_event` copy. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked
@@ -197,6 +208,39 @@ hides a live bug behind one marked fixed, and that failure is silent.
   question was put. Closing a check that was removed from the config would
   write a lie into the tracker that the tracker then repeats forever.
 
+## The dropping rule
+
+A signal from the receiver says how THAT receiver is configured, not that
+the event is bad. The reporter drops an event only on evidence a broken,
+misconfigured, older or partly failing receiver cannot produce. Exactly:
+
+1. The receiver names it in `refused_events` of a 207 that reads whole, with
+   a reason in the closed list `transport.FINAL_REASONS` (`invalid`). The
+   receiver gives `invalid` only for an event that fails the library's own
+   `ReportEventSerializer` after the repair — a check no host setting
+   touches: `occurred_at` is parsed by `serializers.WireDateTimeField`
+   (ISO 8601 by library code, no offset = UTC), never by
+   `REST_FRAMEWORK["DATETIME_INPUT_FORMATS"]` or `TIME_ZONE`. After the
+   repair the only such event is one whose `occurred_at` is not ISO 8601,
+   which `capture()` never produces.
+2. AND another event of the same chunk was disposed of (stored, grouped,
+   ignored, a duplicate) by the same answer. A 207 that names every event
+   of a chunk is held whole, the owner marked down, the fallback raised.
+
+Everything else is kept and sent again: what a host's
+`request_serializer_class` refuses (`retry_events`, reason `rejected`), a
+store failure (`store_failed`), a reason off the list, a 207 that cannot be
+read or lacks a list. A kept event marks the owner down, so the fallback
+digest names the cause. A drop that does happen is counted
+(`alerts_dropped_total{reason="refused_invalid"}`), logged (one WARNING a
+minute) and sent to the NOTIFY seam as its own digest (the first at once,
+then at most once per `FALLBACK_AFTER_MINUTES`, with the events' lines).
+
+Why a misconfigured owner or replica cannot lose an event under this rule:
+its host settings cannot make the library's check fail, and what its host
+serializer refuses is `rejected`, which is never dropped — whichever replica
+answers, in whatever order, the event is retried until one stores it.
+
 ## What is redacted
 
 `redaction.redact` replaces a value with `"***"` when its KEY names a
@@ -222,9 +266,18 @@ secret, in the reporter (before queueing) and in the store (before writing).
   namedtuples and models walked by `json_safe` into dicts), and the second
   item of a two-item list whose first item is a secret name
   (`request.META.items()`).
+- **Containers outside `context`** are never stringified on the capture
+  path. `capture({...})` sends the message `"<dict>"` and carries the walked,
+  redacted copy in `context["message"]`. An exception whose default
+  `__str__` would print a container argument (`ValueError({...})`) has that
+  argument as its redacted copy, in the message and in the trace's
+  exception line, for every exception in the chain. The logging handler
+  formats `logger.error("x %s", {...})` with each container argument
+  redacted. An exception class with its own `__str__` keeps its text.
 - **NOT redacted:** values are never read. A secret inside a value under an
   ordinary key (`{"note": "Bearer abc"}`, a URL with a token in its query),
-  in `message`, `trace`, `request_path` or `release` travels and is stored
+  inside an exception's own `__str__`, a source line in a traceback, a
+  plain-text `message`, `request_path` or `release` travels and is stored
   as it is. An object that is not walked becomes its type name, never its
   repr, so it carries nothing either way.
 

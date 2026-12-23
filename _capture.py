@@ -158,6 +158,7 @@ def _capture(
     user_id,
     exc_info,
 ) -> bool:
+    from . import redaction
     from .conf import alerts_settings
     from .transport import clean_text, json_safe, wire_event
 
@@ -218,7 +219,9 @@ def _capture(
         "release": alerts_settings.RELEASE,
         # A JSON-safe deep copy, taken now: the payload is delivered later,
         # and a caller that keeps using its dict must not rewrite the alert.
-        "context": json_safe(context or {}),
+        # Redacted on that copy, before it is queued, so a secret never
+        # leaves this process in clear; the store redacts again.
+        "context": redaction.redact(json_safe(context or {}), bounded=False),
         "request_path": request_path,
         "trace_id": trace_id,
         "user_id": str(user_id) if user_id else None,

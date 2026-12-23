@@ -97,14 +97,18 @@ def is_secret_key(name: str, secret: frozenset) -> bool:
     return False
 
 
-def redact(context) -> dict:
+def redact(context, *, bounded: bool = True) -> dict:
     """A copy of *context* with secret-bearing entries replaced by ``"***"``.
 
     Never mutates its argument. Every mapping is walked (any
     ``collections.abc.Mapping``, keys made plain strings as in
-    ``transport.json_safe``), lists and tuples too, to ``MAX_DEPTH``; strings
-    are cut to ``MAX_CONTEXT_VALUE``. Idempotent: ``redact(redact(x)) ==
-    redact(x)``, which is what lets the reporter and the store both apply it.
+    ``transport.json_safe``), lists and tuples too. ``bounded`` (the store's
+    form) also cuts: deeper than ``MAX_DEPTH`` is ``"<deep>"``, a list keeps
+    ``MAX_ITEMS``, a string ``MAX_CONTEXT_VALUE`` characters. Unbounded (the
+    reporter's form, over a copy ``json_safe`` already bounded) only
+    redacts, so the copy's visible ``"<truncated>"`` markers travel.
+    Idempotent, and the bounded form of the unbounded one is the bounded form
+    of the input: the reporter and the store can both apply it.
     """
     if not context:
         return {}
@@ -114,7 +118,7 @@ def redact(context) -> dict:
     from .transport import _key
 
     def _walk(value, depth=0):
-        if depth > MAX_DEPTH:
+        if bounded and depth > MAX_DEPTH:
             return "<deep>"
         if isinstance(value, Mapping):
             out = {}
@@ -125,9 +129,10 @@ def redact(context) -> dict:
         if isinstance(value, (list, tuple)):
             if len(value) == 2 and isinstance(value[0], str) and is_secret_key(value[0], secret):
                 return [_walk(value[0], depth + 1), REDACTED]
-            return [_walk(v, depth + 1) for v in value[:MAX_ITEMS]]
+            return [_walk(v, depth + 1) for v in (value[:MAX_ITEMS] if bounded else value)]
         if isinstance(value, str):
-            return str.__str__(value)[:MAX_CONTEXT_VALUE]
+            text = str.__str__(value)
+            return text[:MAX_CONTEXT_VALUE] if bounded else text
         if isinstance(value, (int, float, bool)) or value is None:
             return value
         return f"<{type(value).__name__}>"

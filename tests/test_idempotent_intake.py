@@ -200,12 +200,14 @@ def test_the_same_buffer_delivered_by_two_workers_is_stored_once(wire):
     """Two reporter processes that both hold one buffer (a fork before the
     0.5.0 repair, a replayed dump): sequential here, concurrent on
     PostgreSQL in ``test_concurrent_intake``."""
-    wire.plan = ["down"]
+    wire.plan = lambda index, body: "down"
     for i in range(30):
         assert capture(f"two-workers-{i}") is True
     assert stapel_alerts.flush(3) is False
     copy = transport.buffer.peek()
+    assert len(copy) == 30
 
+    wire.plan = lambda index, body: "ok"
     drain()
     assert transport._send(copy, 100) == []
     assert ErrorEvent.objects.count() == 30

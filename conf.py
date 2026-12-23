@@ -161,7 +161,8 @@ DEFAULTS = {
     "TIMEOUT_SECONDS": 3.0,
     # "async" (default): capture() appends to a bounded queue and returns; one
     # daemon thread per process delivers, in owner and reporter mode alike.
-    # "sync": deliver in the caller's thread. An emergency switch for a host
+    # "sync": deliver in the caller's thread (one attempt, backoff as state —
+    # not the old sleeping retries). An emergency switch for a host
     # where a background thread is the problem — not a test seam (tests call
     # stapel_alerts.flush()).
     "DELIVERY": "async",

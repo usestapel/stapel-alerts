@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Delivery is in the background:** `capture()` enqueues and returns; one worker thread per process delivers (owner and reporter), backoff is worker state instead of a sleep in the caller (an unreachable owner stalled every capture ~36 s). Lost on process death: what is still queued when exit hooks do not run (SIGKILL, OOM, `os._exit`) or the exit flush (`FLUSH_ON_EXIT_SECONDS`) runs out. `DELIVERY="sync"` returns to the caller's thread; tests call `stapel_alerts.flush()`. New keys `DELIVERY`, `QUEUE_MAX`, `FLUSH_ON_EXIT_SECONDS`; metric `alerts_dropped_total{reason}`; events carry `occurred_at`.
+- **Delivery is in the background:** `capture()` enqueues and returns; one worker thread per process delivers (owner and reporter), backoff is worker state instead of a sleep in the caller (an unreachable owner stalled every capture ~36 s). Lost on process death: what is still queued when exit hooks do not run (SIGKILL, OOM, `os._exit`) or the exit flush (`FLUSH_ON_EXIT_SECONDS`) runs out. `DELIVERY="sync"` delivers in the caller's thread again; it is NOT the 0.4.1 behaviour: one attempt per capture with the backoff as state (no sleeping retries), the context copied, `occurred_at` added. Tests call `stapel_alerts.flush()`. New keys `DELIVERY`, `QUEUE_MAX`, `FLUSH_ON_EXIT_SECONDS`; metric `alerts_dropped_total{reason}`; events carry `occurred_at`.
 - **Boot warning `stapel_alerts.W004`:** a process that serves the report endpoint but resolves as a reporter under `MODE="auto"` (an owner with the fleet's `OWNER_URL` in its env); fix: set `MODE="owner"` explicitly. Becomes an error in the next minor. The receiver logs once when it gets reports under its own `SERVICE` name. Known limits: a per-request URLconf is not seen by the check; a self-post that is refused at the connection never reaches the receiver, so only the check speaks — and only the background worker waits on it, never a caller.
 - **`CDN_EXEMPT_FIELDS`** on `Issue` and `ErrorEvent`: error text that quotes a CDN ref is no longer a `cdn_claims_audit` finding.
 - Contract regenerated under stapel-core 0.107.0.
@@ -10,11 +10,12 @@
 - Known: a batch re-delivered after a timeout can be stored twice — as before; closed in the next version.
 
 - **Behaviour change, owner mode:** the store is written on the worker's own connection, outside the caller's transaction. An alert raised inside a transaction that later rolls back is now KEPT (before, it was rolled back with the caller's work, or lost).
-- Fixed in review: the caller's `context` is copied (JSON-safe, deep) at capture time instead of queued by reference; an event json cannot encode is sanitised instead of losing the batch drained with it; a late fork repair is done once under a lock.
+- Fixed in review: the caller's `context` is copied at capture time instead of queued by reference — a walked, JSON-safe deep copy in which keys become strings, cycles become `"<cycle>"` and only leaf objects become their `repr`, so every key still reaches the store's redaction; an event json cannot encode is sanitised instead of losing the batch drained with it; a late fork repair is done once under a lock.
 - `Issue.note` stays visible to `cdn_claims_audit`: it is human-written, and a ref pasted there is genuinely held.
 
 ### For tests
 
+- `flush()` returns False when any delivery failed since the previous `flush()` (including a batch the worker finished before the call); each failure is reported once.
 - Consumer tests asserting alert rows need `stapel_alerts.flush()` and `django_db(transaction=True)`: delivery runs on a background thread with its own database connection. **Django `TestCase` (and plain `django_db`) tests that assert alert rows break**: the rows commit outside the test's rollback, so they are not visible inside it and they outlive it.
 
 ## [0.4.1] — 2026-11-20

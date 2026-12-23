@@ -81,7 +81,7 @@ STAPEL_ALERTS = {
 
 | key | default | what it decides |
 |---|---|---|
-| `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`) |
+| `DELIVERY` | `"async"` | `"async"`: `capture()` appends to a bounded queue and returns; one daemon thread per process delivers (owner and reporter). `"sync"`: deliver in the caller's thread — an emergency switch, not a test seam (tests call `stapel_alerts.flush()`), and not the 0.4.1 behaviour: one attempt per capture, backoff as state (no sleeping retries), context copied, `occurred_at` added |
 | `QUEUE_MAX` | `1000` | the hand-off queue; full = the NEW event is dropped, counted in `alerts_dropped_total{reason="queue_full"}` and the digest, one throttled WARNING |
 | `FLUSH_ON_EXIT_SECONDS` | `2.0` | at interpreter exit and on Celery's `worker_process_shutdown`: one last attempt, no backoff, at most this long |
 

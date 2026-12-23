@@ -40,7 +40,7 @@ class _Probe(APIView):
 
     def get(self, request, slug):
         # On PostgreSQL a NUL in a query parameter is itself the 500
-        # (ValueError from the driver); elsewhere the view fails after it.
+        # (DataError); elsewhere the view fails after it.
         list(Service.objects.filter(name=slug)[:1])
         raise RuntimeError("probe failed")
 
@@ -219,7 +219,7 @@ def test_a_client_reaches_the_5xx_input_with_a_nul_in_the_path(receiver, setting
     _healthy()
     _assert_healthy_delivered()
     probe = ErrorEvent.objects.get(kind="exception")
-    assert probe.message.startswith(("RuntimeError: probe failed", "ValueError")), probe.message
+    assert probe.message.startswith(("RuntimeError: probe failed", "DataError: PostgreSQL text fields cannot contain NUL")), probe.message
     assert probe.request_path.startswith("/probe/") and "\x00" not in probe.request_path
 
 

@@ -97,6 +97,7 @@ DEFAULTS = {
     # event is compared against before it gives up and opens its own. Bounded
     # because this runs on the failure path.
     "SIMILARITY_CANDIDATES": 25,
+    "INTAKE_LEDGER_DAYS": 7,
 
     # ── Notifications ─────────────────────────────────────────────────
     # Who hears about a new issue / a regression / a spike. A list of user

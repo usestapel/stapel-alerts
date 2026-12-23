@@ -152,12 +152,15 @@ def deliver(payloads: list[dict], *, respect_backoff: bool) -> bool:
 
 
 def _store_locally(payloads: list[dict]) -> bool:
+    from .conf import alerts_settings
     from .services import record
 
+    # The ids were minted in this process: it is their source.
+    source = alerts_settings.SERVICE or "unknown"
     ok = True
     for payload in payloads:
         try:
-            record(**_as_record_kwargs(payload))
+            record(**_as_record_kwargs(payload), source=source)
         except Exception:
             logger.warning("alerts: local store failed", exc_info=True)
             ok = False
@@ -190,6 +193,7 @@ def _as_record_kwargs(payload: dict) -> dict:
         "occurrences": int(payload.get("occurrences", 1) or 1),
         "exc_class": payload.get("exc_class", "") or "",
         "occurred_at": occurred_at,
+        "event_id": payload.get("event_id") or None,
     }
 
 
@@ -551,8 +555,10 @@ def wire_event(payload: dict) -> dict:
     Text fields: plain ``str``, NULs and lone surrogates replaced (lengths are
     the store's to fit, deliberately unbounded on the wire). ``level`` /
     ``kind`` / ``environment``: non-blank, else the store's default.
-    ``user_id``: a uuid string or None (a host whose user ids are integers
-    has no uuid to link). ``occurrences``: an int >= 1. ``context`` is the
+    ``user_id`` and ``event_id``: a uuid string or None (a host whose user
+    ids are integers has no uuid to link; an event without an id is stored
+    without the duplicate check, as before). ``occurrences``: an int in
+    ``[1, services.MAX_OCCURRENCES]``. ``context`` is the
     caller's: ``capture()`` hands it over already walked by ``json_safe``
     (finite numbers, clean text, bounded).
     """
@@ -565,16 +571,16 @@ def wire_event(payload: dict) -> dict:
     for name, default in _VOCABULARY_DEFAULTS.items():
         value = clean_text(event.get(name) or "")
         event[name] = value if value.strip() else default
-    user_id = event.get("user_id")
-    if user_id is not None:
-        try:
-            event["user_id"] = str(uuid.UUID(str(user_id)))
-        except (ValueError, TypeError, AttributeError):
-            event["user_id"] = None
-    try:
-        event["occurrences"] = max(1, int(event.get("occurrences", 1) or 1))
-    except (TypeError, ValueError):
-        event["occurrences"] = 1
+    for name in ("user_id", "event_id"):
+        value = event.get(name)
+        if value is not None:
+            try:
+                event[name] = str(uuid.UUID(str(value)))
+            except (ValueError, TypeError, AttributeError):
+                event[name] = None
+    from .services import clamp_occurrences
+
+    event["occurrences"] = clamp_occurrences(event.get("occurrences", 1) or 1)
     return event
 
 

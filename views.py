@@ -56,7 +56,7 @@ from .serializers import (
     ReportResultSerializer,
     ReportSerializer,
 )
-from .services import mark_fixed, record, set_status
+from .services import DUPLICATE, mark_fixed, record, set_status
 from .transport import SERVICE_KEY_HEADER, json_safe, wire_event
 
 #: This module's own logger. A report that cannot be stored is logged HERE
@@ -341,6 +341,7 @@ class ReportView(_AlertsView):
         accepted = 0
         ignored = 0
         unstorable = 0
+        duplicates = 0
         for item in serializer.validated_data["events"]:
             payload = dict(item)
             # The key names the service. A reporter that claims to be another
@@ -356,9 +357,15 @@ class ReportView(_AlertsView):
             # it writes (stapel_alerts.bounds), so reaching this branch means
             # something the ingest did not anticipate; it is logged LOCALLY,
             # on this module's own logger, which the capture handler excludes.
+            # The duplicate check is scoped to who minted the id: the
+            # service the key authenticates, never the body's claim.
+            source = service.name if service is not None else payload.get("service") or "unknown"
             try:
-                if record(**_record_kwargs(payload)) is None:
+                stored = record(**_record_kwargs(payload), source=source)
+                if stored is None:
                     ignored += 1
+                elif stored is DUPLICATE:
+                    duplicates += 1
                 else:
                     accepted += 1
             except Exception:
@@ -369,7 +376,7 @@ class ReportView(_AlertsView):
                     payload.get("service"), payload.get("level"), exc_info=True,
                 )
 
-        if unstorable and not accepted:
+        if unstorable and not accepted and not duplicates:
             # Nothing in the batch survived: the reporter is sending something
             # this store cannot hold and should be told so, in a shape it can
             # act on, rather than being handed a 500 to retry for ever.
@@ -383,7 +390,12 @@ class ReportView(_AlertsView):
             Service.objects.filter(pk=service.pk).update(last_report_at=timezone.now())
 
         return Response(
-            {"accepted": accepted, "ignored": ignored, "unstorable": unstorable},
+            {
+                "accepted": accepted,
+                "ignored": ignored,
+                "unstorable": unstorable,
+                "duplicates": duplicates,
+            },
             status=http_status.HTTP_202_ACCEPTED,
         )
 
@@ -449,6 +461,7 @@ def _record_kwargs(payload: dict) -> dict:
         "occurrences": int(payload.get("occurrences") or 1),
         "occurred_at": payload.get("occurred_at"),
         "exc_class": payload.get("exc_class") or "",
+        "event_id": payload.get("event_id"),
     }
 
 

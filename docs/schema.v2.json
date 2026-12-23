@@ -967,6 +967,12 @@
           "exc_class": {
             "type": "string",
             "default": ""
+          },
+          "event_id": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true,
+            "description": "Minted by the reporter at capture. The store keeps one event per (reporting service, event_id): a re-delivery is a duplicate, stored and counted once. Absent or null: stored without the duplicate check."
           }
         }
       },
@@ -985,10 +991,15 @@
           "unstorable": {
             "type": "integer",
             "description": "Events that could not be stored; logged locally, never a 500."
+          },
+          "duplicates": {
+            "type": "integer",
+            "description": "Events whose event_id this store already holds for the reporting service: not stored again, not counted again. Delivered, from the reporter's point of view."
           }
         },
         "required": [
           "accepted",
+          "duplicates",
           "ignored",
           "unstorable"
         ]

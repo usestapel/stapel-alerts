@@ -152,6 +152,14 @@ class ReportEventSerializer(serializers.Serializer):
     occurrences = serializers.IntegerField(required=False, min_value=1, default=1)
     occurred_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
     exc_class = serializers.CharField(required=False, allow_blank=True, default="")
+    event_id = serializers.UUIDField(
+        required=False,
+        allow_null=True,
+        default=None,
+        help_text="Minted by the reporter at capture. The store keeps one event per "
+        "(reporting service, event_id): a re-delivery is a duplicate, stored and "
+        "counted once. Absent or null: stored without the duplicate check.",
+    )
 
 
 class ReportSerializer(serializers.Serializer):
@@ -165,6 +173,11 @@ class ReportResultSerializer(serializers.Serializer):
     ignored = serializers.IntegerField(help_text="Events dropped by the ingest rules.")
     unstorable = serializers.IntegerField(
         help_text="Events that could not be stored; logged locally, never a 500."
+    )
+    duplicates = serializers.IntegerField(
+        help_text="Events whose event_id this store already holds for the reporting "
+        "service: not stored again, not counted again. Delivered, from the "
+        "reporter's point of view."
     )
 
 

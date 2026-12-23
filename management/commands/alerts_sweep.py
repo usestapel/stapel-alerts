@@ -13,6 +13,8 @@ Two passes, in this order:
    the longest retention. An open issue is NEVER swept, however old: an open
    issue with no events is still a bug nobody fixed, and deleting it would
    turn "unresolved" into "never happened".
+3. **intake ledger keys** older than ``INTAKE_LEDGER_DAYS``: past it, a
+   re-delivery of that event would be stored again.
 """
 from django.core.management.base import BaseCommand
 from django.db.models import Count
@@ -20,7 +22,7 @@ from django.utils import timezone
 from datetime import timedelta
 
 from stapel_alerts.conf import alerts_settings
-from stapel_alerts.models import OPEN_STATUSES, ErrorEvent, Issue
+from stapel_alerts.models import OPEN_STATUSES, ErrorEvent, Issue, ReceivedEvent
 
 
 class Command(BaseCommand):
@@ -73,6 +75,13 @@ class Command(BaseCommand):
         if n_issues and not dry:
             Issue.objects.filter(id__in=list(empty.values_list("id", flat=True))).delete()
         self.stdout.write(f"closed issues with no events left: {n_issues}")
+
+        ledger_days = int(alerts_settings.INTAKE_LEDGER_DAYS)
+        keys = ReceivedEvent.objects.filter(received_at__lt=now - timedelta(days=ledger_days))
+        n_keys = keys.count()
+        if n_keys and not dry:
+            keys.delete()
+        self.stdout.write(f"intake keys older than {ledger_days}d: {n_keys}")
 
         from stapel_alerts.metrics import refresh_open_gauges
 

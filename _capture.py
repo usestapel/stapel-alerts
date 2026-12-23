@@ -32,6 +32,7 @@ import logging
 import threading
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 
 from . import normalise as norm
@@ -205,6 +206,9 @@ def _capture(
         trace_id = _current_trace_id()
 
     payload = {
+        # Minted once, here: the queue, the outage buffer and every
+        # re-delivery carry it, and the store keeps one row per id.
+        "event_id": str(uuid.uuid4()),
         "trace": trace,
         "message": message,
         "service": service,

@@ -295,6 +295,38 @@ class ErrorEvent(models.Model):
         return f"{self.service} {self.level} @ {self.received_at:%Y-%m-%d %H:%M:%S}"
 
 
+class ReceivedEvent(models.Model):
+    """The intake ledger: one row per ``(source, event_id)`` the store took.
+
+    What makes a re-delivered event a no-op. A separate table rather than a
+    column on ``ErrorEvent``, because event rows are deleted by the per-issue
+    cap and by retention while a re-delivery can still arrive: a key whose
+    row was capped away would let the same event be counted twice. Swept by
+    ``alerts_sweep`` after ``INTAKE_LEDGER_DAYS``.
+
+    ``source`` is who minted the id: the service a key authenticates (never
+    the body's claim), or this owner's own ``SERVICE`` for in-process
+    captures. Two reporters can therefore not suppress each other's events.
+    Holds no personal data.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    source = models.CharField(max_length=64)
+    event_id = models.UUIDField()
+    received_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "alerts_received_event"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source", "event_id"], name="alerts_received_event_once"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.source}:{self.event_id}"
+
+
 __all__ = [
     "IssueStatus",
     "OPEN_STATUSES",
@@ -303,6 +335,7 @@ __all__ = [
     "Service",
     "Issue",
     "ErrorEvent",
+    "ReceivedEvent",
     "hash_key",
     "generate_key",
 ]

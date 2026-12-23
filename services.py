@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import logging
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from . import bounds
 from . import normalise as norm
 from .ignore import is_ignored
-from .models import ErrorEvent, EventKind, Issue, IssueStatus, Level
+from .models import ErrorEvent, EventKind, Issue, IssueStatus, Level, ReceivedEvent
 from .redaction import (  # noqa: F401 - re-exported, the historical import path
     ALERTS_REDACT_FIELDS,
     MAX_CONTEXT_VALUE,
@@ -111,13 +111,24 @@ def record(
     occurrences: int = 1,
     occurred_at=None,
     exc_class: str = "",
-) -> ErrorEvent | None:
-    """Store one occurrence. Returns the written :class:`ErrorEvent`, or ``None``.
+    event_id=None,
+    source: str = "",
+):
+    """Store one occurrence. Returns the written :class:`ErrorEvent`, ``None``
+    or :data:`DUPLICATE`.
 
     ``None`` means the occurrence matched the ignore set (:mod:`stapel_alerts.ignore`)
     and was deliberately not stored. It is not an error and callers must not
     treat it as one: a report carrying only ignored events is a report that
     was understood and accepted.
+
+    ``event_id`` (a uuid minted at capture) makes the call idempotent per
+    ``(source, event_id)``: the second store of one key changes nothing — no
+    row, no counter, no notification — and returns :data:`DUPLICATE`.
+    ``source`` is whoever minted the id (the authenticated service); empty
+    means *service*. Concurrent stores of one key serialise on the ledger's
+    unique index: the loser waits for the winner's commit and is the
+    duplicate. Without an ``event_id`` the call behaves as it always did.
 
     Creates or updates the :class:`Issue` it belongs to as a side effect —
     which is the whole point: the tracker is maintained BY the ingest, never
@@ -154,6 +165,11 @@ def record(
     # column's own default rather than being cut into nonsense.
     level = bounds.choice_or_default(Issue, "level", level)
     kind = bounds.choice_or_default(Issue, "kind", kind)
+    occurrences = clamp_occurrences(occurrences)
+
+    event_id = _as_uuid(event_id)
+    if event_id is not None and not _claim(source or service, event_id):
+        return DUPLICATE
 
     frames = norm.normalise_trace(trace) if trace else [norm.normalise_line(message)]
     fingerprint = norm.fingerprint(
@@ -163,11 +179,14 @@ def record(
     issue = find_issue(
         fingerprint=fingerprint, service=service, exc_class=exc_class, frames=frames
     )
-    created = issue is None
+    created = False
     regressed = False
-
-    if created:
-        issue = Issue.objects.create(
+    if issue is not None:
+        # Locked and re-read: two concurrent stores into one issue must add
+        # up, not overwrite each other's counter.
+        issue = Issue.objects.select_for_update().get(pk=issue.pk)
+    else:
+        issue, created = _create_issue(
             fingerprint=fingerprint,
             service=service,
             environment=environment,
@@ -183,7 +202,7 @@ def record(
             count=occurrences,
             count_since_fix=occurrences,
         )
-    else:
+    if not created:
         issue.count += occurrences
         issue.count_since_fix += occurrences
         if occurred_at > issue.last_seen:
@@ -224,13 +243,77 @@ def record(
         request_path=bounds.fit(ErrorEvent, "request_path", request_path),
         trace_id=bounds.fit(ErrorEvent, "trace_id", trace_id),
         user_id=user_id or None,
-        occurrences=max(1, int(occurrences)),
+        occurrences=occurrences,
     )
 
     _cap_events(issue, int(alerts_settings.EVENTS_PER_ISSUE))
     _export_to_sentry(issue, event)
     _after_record(issue, event, created=created, regressed=regressed)
     return event
+
+
+class _Duplicate:
+    """The type of :data:`DUPLICATE`."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "DUPLICATE"
+
+
+#: What :func:`record` returns for an ``event_id`` it has already stored.
+DUPLICATE = _Duplicate()
+
+#: The largest ``occurrences`` one event may carry: a PositiveIntegerField
+#: holds 2**31 - 1 on every backend, and PostgreSQL refuses more.
+MAX_OCCURRENCES = 2**31 - 1
+
+
+def clamp_occurrences(value) -> int:
+    """*value* as an int in ``[1, MAX_OCCURRENCES]``; garbage is 1."""
+    try:
+        return min(MAX_OCCURRENCES, max(1, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 1
+
+
+def _as_uuid(value):
+    import uuid
+
+    if value is None or value == "":
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _claim(source: str, event_id) -> bool:
+    """Write the ledger row for ``(source, event_id)``; False if it exists.
+
+    In a savepoint, so a duplicate leaves the caller's transaction usable.
+    """
+    try:
+        with transaction.atomic():
+            ReceivedEvent.objects.create(
+                source=bounds.fit(ReceivedEvent, "source", source or "unknown"),
+                event_id=event_id,
+            )
+    except IntegrityError:
+        return False
+    return True
+
+
+def _create_issue(*, fingerprint: str, **fields) -> tuple[Issue, bool]:
+    """``(issue, created)``. A concurrent store that opened the same issue
+    first wins; this one then updates it, locked, instead of failing."""
+    try:
+        with transaction.atomic():
+            return Issue.objects.create(fingerprint=fingerprint, **fields), True
+    except IntegrityError:
+        return Issue.objects.select_for_update().get(fingerprint=fingerprint), False
 
 
 _SEVERITY = {
@@ -458,6 +541,9 @@ __all__ = [
     "emit_issue_fact",
     "issue_fact_payload",
     "record",
+    "DUPLICATE",
+    "MAX_OCCURRENCES",
+    "clamp_occurrences",
     "find_issue",
     "redact",
     "is_secret_key",

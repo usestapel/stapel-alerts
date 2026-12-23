@@ -247,7 +247,6 @@ def record(
     )
 
     _cap_events(issue, int(alerts_settings.EVENTS_PER_ISSUE))
-    _export_to_sentry(issue, event)
     _after_record(issue, event, created=created, regressed=regressed)
     return event
 
@@ -352,25 +351,32 @@ def _export_to_sentry(issue: Issue, event: ErrorEvent) -> None:
 
     Storing locally is never conditional on this. The interface is the same
     whether or not Sentry is connected — that is the whole premise of this
-    library — and the forward is best-effort on top.
+    library — and the forward is best-effort on top. Runs after the commit,
+    outside any lock; the ids are written back by key, not by a re-save of
+    rows another store may have moved since.
     """
     from .sentry import forward
 
-    sentry_id = forward(event)
-    if not sentry_id:
-        return
-    event.sentry_event_id = sentry_id
-    event.save(update_fields=["sentry_event_id"])
-    issue.sentry_event_id = sentry_id
-    issue.save(update_fields=["sentry_event_id"])
+    try:
+        sentry_id = forward(event)
+        if not sentry_id:
+            return
+        event.sentry_event_id = sentry_id
+        issue.sentry_event_id = sentry_id
+        ErrorEvent.objects.filter(pk=event.pk).update(sentry_event_id=sentry_id)
+        Issue.objects.filter(pk=issue.pk).update(sentry_event_id=sentry_id)
+    except Exception:
+        logger.warning("alerts: the Sentry forward failed", exc_info=True)
 
 
 def _after_record(issue: Issue, event: ErrorEvent, *, created: bool, regressed: bool) -> None:
-    """Metrics, notifications and the comm fact, after commit."""
+    """The Sentry forward, metrics, notifications and the comm fact, after
+    commit: no network I/O runs under the issue lock."""
     from .metrics import observe_event
     from .notify import notify_issue
 
     def _run():
+        _export_to_sentry(issue, event)
         try:
             observe_event(issue, created=created)
             notify_issue(issue, event, created=created, regressed=regressed)

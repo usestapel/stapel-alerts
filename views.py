@@ -26,6 +26,7 @@ from django.http import Http404
 from django.utils.dateparse import parse_datetime
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status as http_status
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
@@ -56,7 +57,7 @@ from .serializers import (
     ReportSerializer,
 )
 from .services import mark_fixed, record, set_status
-from .transport import SERVICE_KEY_HEADER
+from .transport import SERVICE_KEY_HEADER, json_safe, wire_event
 
 #: This module's own logger. A report that cannot be stored is logged HERE
 #: rather than captured, because capturing it would be the store reporting its
@@ -285,6 +286,20 @@ class IssueFixView(_AlertsView):
         return Response(IssueSerializer(issue).data)
 
 
+class _ReportParser(JSONParser):
+    """Accepts ``NaN``/``Infinity``: a reporter older than 0.5.2 sends them,
+    and a strict parser refuses its whole held batch."""
+
+    strict = False
+
+
+def _repaired(event):
+    """An event as a 0.5.2 reporter would have sent it (``wire_event``)."""
+    if not isinstance(event, dict):
+        return event
+    return wire_event({**event, "context": json_safe(event.get("context") or {})})
+
+
 class ReportView(_AlertsView):
     """``POST /alerts/api/v1/report`` — a batch of events from a reporter.
 
@@ -299,6 +314,7 @@ class ReportView(_AlertsView):
 
     permission_classes = [AllowAny]
     authentication_classes: list = []
+    parser_classes = [_ReportParser, FormParser, MultiPartParser]
     request_serializer_class = ReportSerializer
 
     @extend_schema(request=ReportSerializer, responses={202: ReportResultSerializer})
@@ -315,7 +331,7 @@ class ReportView(_AlertsView):
             return StapelErrorResponse(400, ERR_400_BATCH_TOO_LARGE, {"max": MAX_BATCH})
 
         serializer = (self.get_request_serializer_class() or ReportSerializer)(
-            data={"events": events}
+            data={"events": [_repaired(event) for event in events]}
         )
         if not serializer.is_valid():
             return StapelErrorResponse(

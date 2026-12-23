@@ -133,7 +133,17 @@ hides a live bug behind one marked fixed, and that failure is silent.
   Never flatten a container into one string — redaction (`services.redact`,
   in the store) matches on key names, per segment of a stringified key
   (`services.is_secret_key`). Redaction is the store's: a reporter
-  sends the copied context to the owner, which redacts it in `record()`. The retry schedule is
+  sends the copied context to the owner, which redacts it in `record()`;
+  the names are core's `REDACT_FIELDS` plus `services.ALERTS_REDACT_FIELDS`,
+  `-` and `_` alike. The event `capture()` queues already satisfies the
+  receiver's `ReportEventSerializer` (`transport.wire_event`: no NUL, lone
+  surrogate or non-finite number, non-blank vocabularies, a uuid or no
+  `user_id`), because the receiver refuses a batch as a whole. A batch it
+  still refuses is held whole (backoff, fallback naming the HTTP status);
+  never drop on a refusal — it does not say which event is bad, and an
+  outage or a misconfigured replica refuses healthy events too. The
+  receiver parses `NaN` and repairs each event with `wire_event` before
+  validating, so an older reporter's held batch is accepted. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked
@@ -206,7 +216,7 @@ hides a live bug behind one marked fixed, and that failure is silent.
 | `stapel_core.django.api.errors` | the fleet error envelope + error registry |
 | `stapel_core.django.api.permissions.IsStaffUser` | the tracker wall |
 | `stapel_core.observability.metrics` | `alerts_new_total` / `alerts_open_total` |
-| `stapel_core.observability` `REDACT_FIELDS` | context redaction |
+| `stapel_core.observability` `REDACT_FIELDS` | context redaction (plus `services.ALERTS_REDACT_FIELDS`) |
 | `stapel_core.observability.trace_ids` | correlation on every event |
 | `stapel_core.gdpr.GDPRProvider` | `erase_subject` |
 | `stapel_notifications` (optional) | email/chat + the telegram channel |

@@ -158,7 +158,7 @@ def _capture(
     exc_info,
 ) -> bool:
     from .conf import alerts_settings
-    from .transport import json_safe
+    from .transport import clean_text, json_safe, wire_event
 
     if isinstance(exc_or_message, BaseException):
         trace = _trace_of(exc_or_message)
@@ -172,6 +172,11 @@ def _capture(
         else:
             trace = ""
             exc_class = ""
+
+    # Before anything hashes or encodes them: a lone surrogate makes the
+    # fingerprint raise, and capture() would drop the alert.
+    message = clean_text(message)
+    trace = clean_text(trace)
 
     # The source. Filtering here is what keeps a port scan or a migration's
     # permission chatter from costing an HTTP request per occurrence — the
@@ -219,6 +224,7 @@ def _capture(
         # it happened, and the difference says how long the store was blind.
         "occurred_at": datetime.now(timezone.utc).isoformat(),
     }
+    payload = wire_event(payload)
     if str(alerts_settings.DELIVERY or "async").lower() == "sync":
         from .transport import send
 

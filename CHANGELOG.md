@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## [0.5.0] — 2026-12-23
+
+Minor: delivery moves to the background, a behaviour change. No migration. The stapel-core floor does not move.
 
 - **Delivery is in the background:** `capture()` enqueues and returns; one worker thread per process delivers (owner and reporter), backoff is worker state instead of a sleep in the caller (an unreachable owner stalled every capture ~36 s). Lost on process death: what is still queued when exit hooks do not run (SIGKILL, OOM, `os._exit`) or the exit flush (`FLUSH_ON_EXIT_SECONDS`) runs out. `DELIVERY="sync"` delivers in the caller's thread again; it is NOT the 0.4.1 behaviour: one attempt per capture with the backoff as state (no sleeping retries), the context copied, `occurred_at` added. Tests call `stapel_alerts.flush()`. New keys `DELIVERY`, `QUEUE_MAX`, `FLUSH_ON_EXIT_SECONDS`; metric `alerts_dropped_total{reason}`; events carry `occurred_at`.
 - **Boot warning `stapel_alerts.W004`:** a process that serves the report endpoint but resolves as a reporter under `MODE="auto"` (an owner with the fleet's `OWNER_URL` in its env); fix: set `MODE="owner"` explicitly. Becomes an error in the next minor. The receiver logs once when it gets reports under its own `SERVICE` name. Known limits: a per-request URLconf is not seen by the check; a self-post that is refused at the connection never reaches the receiver, so only the check speaks — and only the background worker waits on it, never a caller.
@@ -8,7 +10,6 @@
 - Contract regenerated under stapel-core 0.107.0.
 - Owner mode: the delivery worker closes its database connection when its queue is empty and when it stops (no idle backend held for the process's life under `CONN_MAX_AGE`), and holds no transaction between events. Verified on PostgreSQL; CI gains a PostgreSQL job and a stapel-core floor job.
 - Known: a batch re-delivered after a timeout can be stored twice — as before; closed in the next version.
-
 - **Behaviour change, owner mode:** the store is written on the worker's own connection, outside the caller's transaction. An alert raised inside a transaction that later rolls back is now KEPT (before, it was rolled back with the caller's work, or lost).
 - Fixed in review: the caller's `context` is copied at capture time instead of queued by reference — a walked, JSON-safe deep copy in which keys become strings, cycles become `"<cycle>"` and only leaf objects become their `repr`, so every key still reaches the store's redaction; an event json cannot encode is sanitised instead of losing the batch drained with it; a late fork repair is done once under a lock.
 - `Issue.note` stays visible to `cdn_claims_audit`: it is human-written, and a ref pasted there is genuinely held.

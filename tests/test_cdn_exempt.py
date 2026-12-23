@@ -9,7 +9,9 @@ REF = "image/" + "a" * 64
 
 #: Every text/JSON column, and why it is or is not exempt.
 EXEMPT = {
-    Issue: {"title", "culprit", "normalised_trace", "note"},
+    # `note` is human-written triage text: a screenshot ref pasted there is
+    # genuinely held, so it stays visible to the audit.
+    Issue: {"title", "culprit", "normalised_trace"},
     ErrorEvent: {"message", "trace", "context", "request_path"},
     Service: set(),
 }
@@ -44,8 +46,10 @@ def test_the_audit_does_not_count_a_quoted_ref_as_a_held_one():
     for model, names in EXEMPT.items():
         for name in names:
             assert is_exempt(model, name), f"{model.__name__}.{name}"
-    # The columns left in: identifiers and enums that cannot hold the ref shape.
+    # Left in: identifiers that cannot hold the ref shape, and the one
+    # column a person writes.
     assert not is_exempt(Issue, "fingerprint")
+    assert not is_exempt(Issue, "note")
 
 
 @pytest.mark.django_db

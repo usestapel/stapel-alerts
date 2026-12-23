@@ -155,7 +155,6 @@ class Issue(models.Model):
         "title": "error text copied from a failure; the failing entity holds the claim",
         "culprit": "frame location copied from a trace; holds no media",
         "normalised_trace": "normalised copy of an error trace; the failing entity holds the claim",
-        "note": "operator triage text about a failure; holds no media",
     }
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

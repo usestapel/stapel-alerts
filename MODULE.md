@@ -127,10 +127,13 @@ hides a live bug behind one marked fixed, and that failure is silent.
   `services.DUPLICATE` for a key it holds. The source is who minted the id:
   the service the key authenticates (`ReportView`), the owner's own
   `SERVICE` (in-process), the body's `service` for a staff replay — never
-  the body's claim under a key. The ledger row also records the event it
-  stored and when the post-commit Sentry forward ran (`forwarded_at`): a
-  duplicate of a key whose forward never ran (the process died after the
-  commit) forwards it, so the forward is at least once. The issue row is locked for the update
+  the body's claim under a key. A duplicate is a key whose row exists: any
+  other integrity error on the claim (an id sequence behind the rows) is a
+  store failure, never a duplicate. The ledger row also records the event
+  it stored and when the post-commit Sentry forward was done
+  (`forwarded_at`: Sentry returned an id, or no DSN): a duplicate of a key
+  whose forward is not done (the process died after the commit, or the
+  forward failed) forwards it. Nothing else retries a forward. The issue row is locked for the update
   (`select_for_update`), and a concurrent create of one fingerprint updates
   the winner's row. Do not dedupe by reading first: the unique index is the
   lock.
@@ -242,12 +245,16 @@ store failure (`store_failed`), a reason off the list, an `invalid` without
 proofs 2 and 3, a 207 that cannot be read or lacks a list. A request
 refused as a whole marks the owner down (backoff, outage digest). An event
 kept one by one while the same receiver stores the events around it does
-not: it goes again with the next attempt, and once it has been kept in
-`PARK_AFTER_ATTEMPTS` such attempts AND `PARK_AFTER_MINUTES` have passed
-since the first, it is parked — out of the retry loop, counted
-(`alerts_dropped_total{reason="parked_<reason>"}`) and named once in a
-digest with its reason. An attempt in which the receiver stored nothing
-measures nothing and never counts toward parking. A drop that does happen
+not: it goes again on its own step of `RETRY_BACKOFF` (`transport._due`;
+events captured meanwhile go at once), so its attempts are spaced by the
+schedule, and once it has been kept in `PARK_AFTER_ATTEMPTS` such attempts
+AND `PARK_AFTER_MINUTES` have passed since the first, it is parked — out
+of the retry loop, counted (`alerts_dropped_total{reason="parked_<reason>"}`)
+and named in a digest with its reason (the last ten listed, all counted,
+cleared only once NOTIFY took it). An attempt in which the receiver stored
+nothing, or refused a chunk whole, measures nothing and never counts
+toward parking. Owner mode applies the same rule to the events its local
+store fails to write. A drop that does happen
 is counted (`alerts_dropped_total{reason="refused_invalid"}`), logged (one
 WARNING a minute) and sent to the NOTIFY seam as its own digest (the first
 at once, then at most once per `FALLBACK_AFTER_MINUTES`, with the events'
@@ -298,20 +305,26 @@ secret, in the reporter (before queueing) and in the store (before writing).
   `logger.error({...})`, `logger.error("x %s", {...})` (`%s`, `%r`,
   `%(key)s`), `logger.exception(exc)` and an exception whose default
   `__str__` prints its arguments (`ValueError({...})`), in the message and
-  in the trace's exception line, for every exception in the chain. Do not
+  in the trace's exception line, for every exception in the chain;
+  `OrderedDict`, `defaultdict`, `deque` and dict views are walked the same
+  way. A class, a function, a dataclass, a namedtuple or any other object
+  with its own `__repr__` is that repr, with each `name=value` and
+  `'name': value` whose name is a secret masked (`redaction.mask_text`). Do not
   change what these print: the fingerprint is taken over it, and a changed
   text reopens every existing issue (`tests/test_fingerprint_stability.py`
-  pins 0.5.2's values). An exception class or object with its own
-  `__str__` keeps its text; an object inside a container whose `repr` is
-  its own is its type name.
+  pins 0.5.2's values for 44 inputs). An exception class or object with its
+  own `__str__` keeps its text.
 - **NOT redacted:** values are never read. A secret inside a value under an
   ordinary key (`{"note": "Bearer abc"}`, a URL with a token in its query),
-  inside an exception's own `__str__` (an exception class with its own
-  `__str__` is sent as it prints itself: `KeyError({"password": ...})`
-  prints the mapping's repr unmasked), a source line in a traceback, a
-  plain-text `message`, `request_path` or `release` travels and is stored
-  as it is. An object that is not walked becomes its type name, never its
-  repr, so it carries nothing either way.
+  inside an exception's own `__str__` — `KeyError`, `OSError` and its
+  subclasses, `ImportError`, `SyntaxError`, Django's and DRF's
+  `ValidationError`, `subprocess.CalledProcessError` print their arguments
+  unmasked, in the message and the trace —, in an `ExceptionGroup`'s
+  sub-exceptions or an exception's notes (trace only), in an own repr in
+  any form but `name=value` / `'name': value` (`<Conn postgres://u:secret@db>`),
+  a source line in a traceback, a plain-text `message`, `request_path` or
+  `release` travels and is stored as it is. In `context`, an object that is
+  not walked becomes its type name, never its repr.
 
 ## For tests
 

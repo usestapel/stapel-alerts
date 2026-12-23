@@ -75,11 +75,11 @@ STAPEL_ALERTS = {
 | `FALLBACK` | `{}` | `{"TELEGRAM_BOT_TOKEN": ..., "TELEGRAM_CHAT_ID": ...}` |
 | `FALLBACK_AFTER_MINUTES` | `10` | how long the owner may be silent before the digest |
 | `BUFFER_MAX` | `500` | bounded buffer; oldest dropped, count kept |
-| `RETRY_BACKOFF` | `[1, 5, 30]` | after the Nth consecutive failure, no attempt for step N (the last repeats); the worker only accumulates meanwhile. `[]` = no timer, held events go with the next one |
+| `RETRY_BACKOFF` | `[1, 5, 30]` | after the Nth consecutive failure, no attempt for step N (the last repeats); the worker only accumulates meanwhile. An event held alone beside stored ones waits for its own Nth step while the rest goes at once. `[]` = no timer, held events go with the next one. Owner mode uses it for what the local store fails to write |
 | `TIMEOUT_SECONDS` | `3.0` | per HTTP attempt |
 | `BATCH_MAX_BYTES` | `512000` | the largest `POST /report` body (beside the 100-event batch). A 413 on several events halves the limit (floor 8192), and it doubles back after 8 delivered requests until it is this value again. An event is never cut for a learned limit: one refused alone with a 413 is held uncut while the rest go on (and parked after `PARK_AFTER_*`). Only an event bigger than this value is sent as a cut copy (trace to what the store keeps, context, then trace, message and path halved), never dropped. Set it to a proxy's limit that will not change |
-| `PARK_AFTER_ATTEMPTS` | `20` | an event the owner keeps refusing one by one while it stores the events around it (a host serializer's `rejected`, `store_failed`, a proxy's 413 on it alone, `invalid` without the evidence to drop it) does not mark the owner down; it is parked — out of the retry loop, counted as `alerts_dropped_total{reason="parked_<reason>"}`, named once in a digest — after this many such attempts AND `PARK_AFTER_MINUTES` since the first. An attempt in which the owner stored nothing never counts. `0`: never park |
-| `PARK_AFTER_MINUTES` | `60` | the other bound of `PARK_AFTER_ATTEMPTS`; `0`: never park |
+| `PARK_AFTER_ATTEMPTS` | `20` | an event the owner keeps refusing one by one while it stores the events around it (a host serializer's `rejected`, `store_failed`, a proxy's 413 on it alone, `invalid` without the evidence to drop it) does not mark the owner down; it is parked — out of the retry loop, counted as `alerts_dropped_total{reason="parked_<reason>"}`, named in a digest (ten listed, all counted) — after this many such attempts AND `PARK_AFTER_MINUTES` since the first. Attempts are spaced by `RETRY_BACKOFF` (on `[1, 5, 30]`, the 20th attempt comes 516 s after the first at the earliest). An attempt in which the owner stored nothing, or refused a chunk whole, never counts. `0`: never park |
+| `PARK_AFTER_MINUTES` | `1440` | the other bound of `PARK_AFTER_ATTEMPTS`; `0`: never park |
 
 ### Delivery
 

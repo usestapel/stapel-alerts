@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+Patch. No migration, no new setting.
+
+- **Fixed: one invalid event held the reporter's buffer (0.5.0, and 0.4.1 by reading).** A non-finite number in `context` (`inf`, `nan`), a NUL in `message`, `request_path` or `trace_id`, a lone surrogate in `message`, a blank `level`/`environment` or a non-uuid `user_id` (an integer user id) made the receiver refuse the WHOLE batch with a 400; the reporter re-buffered it and re-sent it with every later event, so nothing was stored and every `flush()` was False until `BUFFER_MAX` newer events evicted it. In owner mode the event itself was lost (PostgreSQL refuses `NaN` and NUL). A client could trigger it: `GET /<prefix>/%00/` on a DRF view with a path parameter that ends in a 5xx records the NUL in `request_path` (on PostgreSQL the NUL in the query is itself the 500).
+- `capture()` now hands over an event that satisfies `ReportEventSerializer` and the store (`transport.wire_event`): NULs and lone surrogates replaced with U+FFFD in every text field and context string/key, non-finite floats as `"NaN"`/`"Infinity"`/`"-Infinity"`, blank `level`/`kind`/`environment` as the store's default, a non-uuid `user_id` as none. The body is strict JSON (`allow_nan=False`).
+- Fixed: a lone surrogate in a message made the fingerprint raise and `capture()` dropped the alert; text is cleaned before it is hashed.
+- **Backstop:** a batch the owner refuses for its content (400, 413, 422) is bisected; the healthy events are delivered and the refused one is dropped, counted in `alerts_dropped_total{reason="rejected"}` and the digest's dropped figure, with one throttled WARNING. A 401, 403, 429, 5xx or network failure keeps the backoff and the buffer as before.
+- Redaction: `services.ALERTS_REDACT_FIELDS` adds `set-cookie`, `x-api-key`, `api-key`, `secret_key`, `proxy-authorization`, `x-auth-token`, `x-csrftoken`, `csrftoken`, `sessionid`, `session_id`, `accesstoken`, `new_password`, `password1`, `password2` to core's `REDACT_FIELDS`; matching treats `-` and `_` as the same character (so `X-Api-Key`, `x_api_key`, `HTTP_X_API_KEY` all match).
+- Django lazy strings and `ipaddress` values keep their text in a context instead of becoming `"<__proxy__>"` / `"<IPv4Address>"`.
+
 ## [0.5.1] — 2026-12-23
 
 Patch, security. No migration, no new setting.

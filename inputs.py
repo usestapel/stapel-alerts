@@ -84,13 +84,8 @@ class AlertsLogHandler(logging.Handler):
             return
         if _excluded(record.name, _SUPERSEDED_LOGGERS):
             return
-        try:
-            message = record.getMessage()
-        except Exception:
-            message = str(record.msg)
-
         capture(
-            message,
+            _message_of(record),
             level=level_for(record.levelno),
             kind="log",
             exc_info=record.exc_info,
@@ -105,6 +100,40 @@ class AlertsLogHandler(logging.Handler):
 
     def handleError(self, record) -> None:  # pragma: no cover - stderr silence
         pass
+
+
+def _message_of(record: logging.LogRecord):
+    """The record's message, never a container's repr.
+
+    ``logger.error({...})`` hands the dict itself to ``capture()``, which
+    carries it walked and redacted. ``logger.error("payload %s", {...})``
+    is formatted with each container argument replaced by its walked,
+    redacted copy, so ``%s`` prints keys whose secret values are masked.
+    A scalar argument and an object's own ``__str__`` are formatted as
+    logging formats them.
+    """
+    from collections.abc import Mapping
+
+    from . import redaction
+    from .transport import _fields, json_safe
+
+    def _safe(value):
+        if _fields(value) is not None or isinstance(value, (list, tuple, set, frozenset)):
+            return redaction.redact(json_safe(value), bounded=False)
+        return value
+
+    if not isinstance(record.msg, str):
+        return record.msg
+    args = record.args
+    if not args:
+        return record.msg
+    try:
+        if isinstance(args, Mapping):
+            # One mapping argument: ``%s`` prints it, ``%(key)s`` reads it.
+            return record.msg % _safe(args)
+        return record.msg % tuple(_safe(arg) for arg in args)
+    except Exception:
+        return record.msg
 
 
 def _excluded(logger_name: str, excluded) -> bool:

@@ -272,3 +272,105 @@ def test_other_failures_keep_the_buffer_and_the_backoff(receiver, failure):
     assert len(transport.buffer) == 2
     assert transport.buffer.failures == 1
     assert ErrorEvent.objects.count() == 0
+
+
+# ── a systemic 400 is an unavailable owner, not a bad event ─────────────
+
+
+def test_a_400_to_every_request_holds_everything_and_raises_the_fallback(receiver, settings):
+    """An owner that refuses every request (its ALLOWED_HOSTS lacks the name
+    the reporter uses, a proxy, a wrong scheme) is down, not picky: nothing
+    is dropped, flush() says so and the fallback channel is used."""
+    sent = []
+    settings.STAPEL_ALERTS = {
+        **settings.STAPEL_ALERTS,
+        "FALLBACK_AFTER_MINUTES": 0,
+        "NOTIFY": lambda subject, body: sent.append(subject) or True,
+    }
+    receiver.override = lambda body: 400
+
+    for i in range(5):
+        assert capture(f"m-{i}", context={}) is True
+    assert stapel_alerts.flush(2) is False
+
+    assert len(transport.buffer) == 5
+    assert transport.buffer.dropped == 0
+    assert transport.buffer.down_since is not None
+    assert sent and "cannot reach the alert store" in sent[0]
+    assert ErrorEvent.objects.count() == 0
+
+
+def test_a_systemic_400_costs_a_bounded_number_of_requests(receiver):
+    receiver.override = lambda body: 400
+    batch = [{"message": f"m-{i}", "level": "error"} for i in range(64)]
+
+    assert transport.deliver(batch, respect_backoff=False) is False
+    assert len(transport.buffer) == 64
+    assert len(receiver.calls) <= 4, receiver.calls
+
+
+def test_a_lone_bad_event_is_held_until_a_healthy_one_joins_it(receiver):
+    receiver.override = _reject_marked(400)
+    dropped_before = transport.buffer.dropped
+
+    assert capture("reject-me", context={}) is True
+    assert stapel_alerts.flush(2) is False
+    assert len(transport.buffer) == 1
+    assert transport.buffer.dropped == dropped_before
+
+    assert capture("healthy-0", context={}) is True
+    assert stapel_alerts.flush(2) is True
+    assert len(transport.buffer) == 0
+    assert transport.buffer.dropped == dropped_before + 1
+    assert list(ErrorEvent.objects.values_list("message", flat=True)) == ["healthy-0"]
+
+
+def test_two_bad_events_do_not_hide_a_healthy_newest_one(receiver):
+    receiver.override = _reject_marked(400)
+    batch = [
+        {"message": "reject-me", "level": "error"},
+        {"message": "reject-me", "level": "error"},
+        {"message": "healthy-0", "level": "error"},
+    ]
+
+    assert transport.deliver(batch, respect_backoff=False) is True
+    assert list(ErrorEvent.objects.values_list("message", flat=True)) == ["healthy-0"]
+    assert len(transport.buffer) == 0
+
+
+def test_a_huge_int_in_context_does_not_stall_the_buffer(receiver):
+    assert capture("huge-int", context={"n": 10**5000, "small": 7}) is True
+    _healthy()
+
+    _assert_healthy_delivered()
+    context = ErrorEvent.objects.get(message="huge-int").context
+    assert context["small"] == 7
+    assert context["n"].startswith("<int")
+
+
+# ── the receiver repairs what an older reporter holds ───────────────────
+
+
+def test_the_receiver_accepts_an_old_reporters_poisoned_batch(api_client):
+    _, key = Service.create_with_key("svc-old")
+    body = (
+        '{"events": ['
+        '{"message": "old-healthy-0"},'
+        '{"message": "old-bad\\u0000msg", "context": {"r": NaN, "s": Infinity}, "user_id": "5",'
+        ' "request_path": "/x\\u0000", "level": ""},'
+        '{"message": "old-healthy-1"}'
+        "]}"
+    )
+
+    response = api_client.post(
+        "/alerts/api/v1/report", data=body, content_type="application/json",
+        HTTP_X_SERVICE_KEY=key,
+    )
+
+    assert response.status_code == 202, response.content
+    assert json.loads(response.content)["accepted"] == 3
+    bad = ErrorEvent.objects.get(message__startswith="old-bad")
+    assert "\x00" not in bad.message and "\x00" not in bad.request_path
+    assert bad.context == {"r": "NaN", "s": "Infinity"}
+    assert bad.user_id is None and bad.level == "error"
+    assert {"old-healthy-0", "old-healthy-1"} <= set(ErrorEvent.objects.values_list("message", flat=True))

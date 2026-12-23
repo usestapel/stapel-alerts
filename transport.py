@@ -237,31 +237,64 @@ def _send(batch: list[dict], chunk_size: int) -> list[dict]:
     """POST *batch* in chunks; return what is still undelivered, in order.
 
     A chunk the owner refuses for its content is split in half and each half
-    sent again, down to the single event the owner will not take, which is
-    dropped and counted (``alerts_dropped_total{reason="rejected"}``). Any
-    other failure stops the attempt: that chunk and everything after it are
-    returned to be held.
+    sent again, down to single events. A refused single event is dropped
+    (``alerts_dropped_total{reason="rejected"}``) only when the owner
+    ACCEPTED something in the same attempt: an owner that refuses everything
+    (a missing ``ALLOWED_HOSTS`` entry, a proxy) answers 400 too, and is
+    unavailable, not picky. So, before anything is accepted, the third
+    refusal sends the newest event alone; refused as well, the whole batch is
+    held and the attempt is a failure (backoff, fallback): at most four
+    requests per attempt. A lone bad event is held the same way until a
+    healthy one joins it. Any other failure stops the attempt and holds the
+    rest.
     """
+    if not batch:
+        return []
     pending = [batch[i:i + chunk_size] for i in range(0, len(batch), chunk_size)]
+    delivered: set[int] = set()
+    refused: list[dict] = []
+    refusals = 0
+    probe = batch[-1]
+    probed = False
     while pending:
         chunk = pending.pop(0)
         outcome = _post(chunk)
         if outcome is REJECTED:
+            refusals += 1
             if len(chunk) == 1:
-                _drop_rejected(1)
+                refused.append(chunk[0])
+                probed = probed or chunk[0] is probe
             else:
                 middle = len(chunk) // 2
                 pending[0:0] = [chunk[:middle], chunk[middle:]]
-            continue
+            if delivered or refusals < 3:
+                continue
+            if not probed:
+                probed = True
+                pending = [rest for rest in ([e for e in p if e is not probe] for p in pending) if rest]
+                pending.insert(0, [probe])
+                continue
+            break
         if not outcome:
-            return [item for piece in (chunk, *pending) for item in piece]
-    return []
+            break
+        delivered.update(id(event) for event in chunk)
+    if not delivered:
+        return list(batch)
+    held = [event for event in batch if id(event) not in delivered and not _in(event, refused)]
+    _drop_rejected(sum(1 for event in batch if _in(event, refused)))
+    return held
+
+
+def _in(event: dict, events: list[dict]) -> bool:
+    return any(event is other for other in events)
 
 
 def _drop_rejected(count: int) -> None:
     global _last_rejection_warning, _rejected_since_warning
     from ._delivery import record_dropped
 
+    if count <= 0:
+        return
     record_dropped("rejected", count)
     _rejected_since_warning += count
     now = time.monotonic()
@@ -319,6 +352,20 @@ def clean_text(text) -> str:
     return _UNSAFE_TEXT.sub(_REPLACEMENT, text)
 
 
+#: Ints wider than this many bits travel as text: CPython refuses to turn an
+#: int of more than 4300 digits into a string, so ``json.dumps`` would raise
+#: and the batch would be held for ever.
+MAX_INT_BITS = 4096
+
+
+def bounded_int(number: int):
+    """*number* as a plain int, or ``"<int of N bits>"`` when it is too wide."""
+    if isinstance(number, bool):
+        return number
+    bits = number.bit_length()
+    return int(number) if bits <= MAX_INT_BITS else f"<int of {bits} bits>"
+
+
 def finite(number: float):
     """A float JSON can carry: a non-finite one as ``"NaN"`` / ``"Infinity"``
     / ``"-Infinity"`` (strict JSON has no literal for them)."""
@@ -370,7 +417,9 @@ class _Walker:
         self.nodes += 1
         if isinstance(value, float):
             return finite(value)
-        if value is None or isinstance(value, (bool, int)):
+        if isinstance(value, int):
+            return bounded_int(value)
+        if value is None:
             return value
         if isinstance(value, str):
             return self._text(value)
@@ -544,7 +593,9 @@ def _safe_event(event) -> dict:
 def _safe_field(value):
     if isinstance(value, float):
         return finite(value)
-    if value is None or isinstance(value, (bool, int)):
+    if isinstance(value, int):
+        return bounded_int(value)
+    if value is None:
         return value
     if isinstance(value, str):
         return clean_text(value)

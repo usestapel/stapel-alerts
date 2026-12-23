@@ -1,6 +1,6 @@
 # Errors — Русский
 
-`50` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
+`51` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
 
 | Код | Статус | Параметры | Действие | Текст |
 |---|---|---|---|---|
@@ -31,6 +31,7 @@
 | `error.401.unauthorized` | 401 | — | `reauthenticate` | Требуется аутентификация |
 | `error.402.payment_required` | 402 | — | `retry` | Требуется оплата |
 | `error.403.alerts_service_key_invalid` | 403 | — | `retry` | Этот сервисный ключ недействителен |
+| `error.403.delegation_scope` | 403 | — | `bug` | Делегированный доступ не распространяется на этот запрос |
 | `error.403.forbidden` | 403 | — | `retry` | У вас нет прав для выполнения этого действия |
 | `error.403.network_blocked` | 403 | — | `contact_support` | Запросы из этой сети не разрешены. |
 | `error.403.verification_enrollment_required` | 403 | — | `verify` | Требуется регистрация фактора подтверждения. |

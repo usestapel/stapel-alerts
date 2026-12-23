@@ -30,7 +30,7 @@ pip install git+https://github.com/usestapel/stapel-alerts
 | Config axes | 6 |
 | Usage surface | 18 |
 | Extension points | 7 |
-| Error codes | 50 |
+| Error codes | 51 |
 | Fleet dependencies | [`celery`](https://github.com/usestapel/celery) (optional) · [`sentry-sdk`](https://github.com/usestapel/sentry-sdk) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) · [`stapel-notifications`](https://github.com/usestapel/stapel-notifications) (optional) |
 
 ## Documentation

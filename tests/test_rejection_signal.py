@@ -115,6 +115,27 @@ def test_a_store_failure_is_named_for_retry_not_refused(wire, monkeypatch):
     assert answer["unstorable"] == 1
 
 
+def test_duplicates_and_a_store_failure_name_the_failure(wire, monkeypatch):
+    """A re-delivery whose new event fails to store: the duplicates were
+    disposed of, so the answer names the failure instead of refusing all."""
+    seen = _event("seen")
+    wire.post(_body(seen))
+    real = views.record
+
+    def _record(**kwargs):
+        if kwargs["message"] == "flaky":
+            raise RuntimeError("lock timeout")
+        return real(**kwargs)
+
+    monkeypatch.setattr(views, "record", _record)
+    flaky = _event("flaky")
+    status, content = wire.post(_body(seen, flaky))
+    assert status == 207, content
+    answer = json.loads(content)
+    assert answer["duplicates"] == 1
+    assert [e["event_id"] for e in answer["retry_events"]] == [flaky["event_id"]]
+
+
 def test_nothing_storable_is_still_a_422(wire, monkeypatch):
     """A store that cannot write at all (the database is down) refuses the
     request: the reporter holds the batch, as in 0.5.2."""

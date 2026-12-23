@@ -731,7 +731,10 @@ def wire_event(payload: dict) -> dict:
     be the one that gets a batch refused.
 
     Text fields: plain ``str``, NULs and lone surrogates replaced (lengths are
-    the store's to fit, deliberately unbounded on the wire). ``level`` /
+    the store's to fit, deliberately unbounded on the wire); a number or a
+    bool is its text, any other value (a dict, a list) its type name
+    (``"<dict>"``), never its ``repr`` — a repr carries what redaction, which
+    reads keys only in ``context``, cannot see. ``level`` /
     ``kind`` / ``environment``: non-blank, else the store's default.
     ``user_id`` and ``event_id``: a uuid string or None (a host whose user
     ids are integers has no uuid to link; an event without an id is stored
@@ -745,9 +748,9 @@ def wire_event(payload: dict) -> dict:
     event = dict(payload)
     for name in _TEXT_FIELDS:
         if name in event:
-            event[name] = clean_text(event[name] if event[name] is not None else "")
+            event[name] = _as_text(event[name])
     for name, default in _VOCABULARY_DEFAULTS.items():
-        value = clean_text(event.get(name) or "")
+        value = _as_text(event.get(name) or "")
         event[name] = value if value.strip() else default
     for name in ("user_id", "event_id"):
         value = event.get(name)
@@ -760,6 +763,22 @@ def wire_event(payload: dict) -> dict:
 
     event["occurrences"] = clamp_occurrences(event.get("occurrences", 1) or 1)
     return event
+
+
+def _as_text(value) -> str:
+    """A wire text field: str, number or bool as text; None as ""; anything
+    else as its type name."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return clean_text(str(bounded_int(value)))
+    if isinstance(value, float):
+        return str(finite(value))
+    return f"<{type(value).__name__}>"
 
 
 def _post(batch: list[dict]) -> "_Answer | bool":

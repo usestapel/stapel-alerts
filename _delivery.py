@@ -168,7 +168,7 @@ def enqueue(payload: dict) -> bool:
     if inline:
         from .transport import deliver
 
-        deliver(inline, respect_backoff=False)
+        deliver(inline, respect_backoff=False, force=True)
     if not accepted:
         record_dropped("queue_full", 1)
         if warn is not None:
@@ -265,6 +265,7 @@ def _loop(state: _State) -> None:
                     state.cv.wait()
             incoming = list(state.items)
             state.items.clear()
+            forced = attempt and state.force
             if attempt:
                 state.force = False
             state.busy = True
@@ -282,7 +283,7 @@ def _loop(state: _State) -> None:
             continue
         ok = False
         try:
-            ok = _deliver(state, incoming)
+            ok = _deliver(state, incoming, forced)
         except Exception:
             logger.warning("alerts: delivery failed", exc_info=True)
         finally:
@@ -294,7 +295,7 @@ def _loop(state: _State) -> None:
                 state.cv.notify_all()
 
 
-def _deliver(state: _State, incoming: list[dict]) -> bool:
+def _deliver(state: _State, incoming: list[dict], forced: bool = False) -> bool:
     from .transport import deliver
 
     from django.db import close_old_connections
@@ -305,7 +306,7 @@ def _deliver(state: _State, incoming: list[dict]) -> bool:
     # worker gets the same treatment: the NOTIFY fallback may open one.
     close_old_connections()
     try:
-        return deliver(incoming, respect_backoff=False)
+        return deliver(incoming, respect_backoff=False, force=forced)
     finally:
         with state.cv:
             idle = not state.items

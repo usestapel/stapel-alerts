@@ -128,6 +128,12 @@ class _Buffer:
             self._items.clear()
             return items
 
+    def remove(self, events: list[dict]) -> None:
+        """Take exactly these payloads (by identity) out of the buffer."""
+        gone = {id(event) for event in events}
+        with self._lock:
+            self._items = deque(item for item in self._items if id(item) not in gone)
+
     def peek(self) -> list[dict]:
         with self._lock:
             return list(self._items)
@@ -178,70 +184,170 @@ buffer = _Buffer()
 _report_lock = threading.Lock()
 
 
+#: The most events one ``DELIVERY = "sync"`` capture attempts: the new
+#: ones first, then the oldest held. The rest wait for the next attempt.
+SYNC_MAX_EVENTS = 10
+
+
 def send(payload: dict) -> bool:
     """Deliver one payload in the caller's thread (``DELIVERY = "sync"``).
 
-    Returns whether it reached a store. Inside a backoff window a reporter
-    only buffers it.
+    Returns whether it reached a store. Inside a backoff window it is only
+    held; at most ``SYNC_MAX_EVENTS`` events are attempted per call.
     """
-    return deliver([payload], respect_backoff=True)
+    return deliver([payload], respect_backoff=True, limit=SYNC_MAX_EVENTS)
 
 
-def deliver(payloads: list[dict], *, respect_backoff: bool) -> bool:
-    """Route *payloads* to the store this process is configured for."""
+def deliver(
+    payloads: list[dict], *, respect_backoff: bool, force: bool = False, limit: int | None = None
+) -> bool:
+    """Route *payloads* to the store this process is configured for.
+
+    ``force`` (``flush()``, the exit flush) attempts every held event, also
+    one inside its own step of ``RETRY_BACKOFF``. ``limit`` bounds how many
+    events this call attempts."""
     if resolve_mode() == "owner":
-        return _store(payloads, respect_backoff=respect_backoff)
-    return _report(payloads, respect_backoff=respect_backoff)
+        return _store(payloads, respect_backoff=respect_backoff, force=force, limit=limit)
+    return _report(payloads, respect_backoff=respect_backoff, force=force, limit=limit)
 
 
-def _store(payloads: list[dict], *, respect_backoff: bool) -> bool:
+def _unreachable_errors() -> tuple:
+    """Store failures that say the store cannot write anything now (the
+    database unreachable or restarting, its schema missing, the caller's
+    transaction broken), not that one event is bad."""
+    from django.db import InterfaceError, OperationalError, ProgrammingError
+    from django.db.transaction import TransactionManagementError
+
+    return (OperationalError, InterfaceError, ProgrammingError, TransactionManagementError)
+
+
+def _caller_transaction():
+    """The connection the store writes on, when this thread is inside an
+    atomic block on it (a ``DELIVERY = "sync"`` capture in a request
+    transaction); else None."""
+    try:
+        from django.db import router, transaction
+
+        from .models import ErrorEvent
+
+        connection = transaction.get_connection(router.db_for_write(ErrorEvent))
+        return connection if connection.in_atomic_block else None
+    except Exception:
+        return None
+
+
+def _store(
+    payloads: list[dict], *, respect_backoff: bool, force: bool = False, limit: int | None = None
+) -> bool:
     """Owner mode: store in process; what the store cannot write now is held
     and retried as a reporter holds what its owner did not store (a missing
-    table before ``migrate``, a database restarting)."""
+    table before ``migrate``, a database restarting).
+
+    The first failure that says the store is unreachable
+    (``_unreachable_errors``) holds the rest of the attempt whole and marks
+    the store down, so an outage costs one store call per backoff step. A
+    failure of one event alone does not stop the others. Inside the caller's
+    transaction an event is stored there and released from the buffer only
+    once that transaction commits: a rollback keeps it held."""
     from ._delivery import _clock
     from .conf import alerts_settings
 
     maximum = int(alerts_settings.BUFFER_MAX)
+    caller = _caller_transaction()
+    pending: list[dict] = []
     with _report_lock:
         _hold(payloads, maximum)
         if respect_backoff and _clock() < buffer.next_attempt_at:
             return False
+        if caller is not None and caller.needs_rollback:
+            # Nothing can be written in a transaction that must roll back.
+            return False
         batch = buffer.drain()
-        due, waiting = _due(batch)
+        due, waiting, early = _due(batch, force=force)
+        due, deferred = _bound(due, payloads, limit)
         buffer.kept_reasons = {}
         buffer.last_cause = None
-        failed = []
-        for payload in due:
-            if not _store_locally([payload]):
-                failed.append(payload)
-                _note_reason(payload, "store_failed")
-        buffer.attempt_stored = len(failed) < len(due)
-        buffer.attempt_whole = False
-        if failed:
+        failed, stored, unreachable = _store_locally(due)
+        buffer.attempt_stored = bool(stored)
+        buffer.attempt_whole = unreachable is not None
+        if unreachable is not None:
+            buffer.last_cause = (
+                f"the local alert store is unreachable ({type(unreachable).__name__}); "
+                f"{len(failed)} event(s) held for retry"
+            )
+            logger.warning(
+                "alerts: the local alert store is unreachable (%s: %s); %d event(s) held for retry",
+                type(unreachable).__name__, str(unreachable).strip()[:200], len(failed),
+            )
+        elif failed:
             buffer.last_cause = (
                 f"the local alert store did not store {len(failed)} event(s); held for retry"
             )
-        delivered = _dispose(batch, due, failed, waiting, maximum)
+        if caller is not None:
+            pending = stored
+        delivered = _dispose(batch, due, failed, waiting + deferred + pending, maximum, early)
+    if pending:
+        from django.db import transaction
+
+        transaction.on_commit(lambda: _release(pending), using=caller.alias)
     _maybe_digest_parked()
     if not delivered:
         _maybe_fallback()
     return delivered
 
 
-def _store_locally(payloads: list[dict]) -> bool:
+def _release(events: list[dict]) -> None:
+    """The caller's transaction committed: what it stored leaves the buffer."""
+    with _report_lock:
+        buffer.remove(events)
+        _forget_released()
+
+
+def _bound(due: list[dict], payloads: list[dict], limit: int | None):
+    """``(attempt, deferred)``: at most *limit* of *due*, the new *payloads*
+    first, then the oldest; the rest is deferred, not attempted."""
+    if limit is None or len(due) <= limit:
+        return due, []
+    new = {id(p) for p in payloads}
+    room = max(0, limit - sum(1 for event in due if id(event) in new))
+    attempt, deferred = [], []
+    for event in due:
+        if id(event) in new:
+            attempt.append(event)
+        elif room > 0:
+            attempt.append(event)
+            room -= 1
+        else:
+            deferred.append(event)
+    return attempt, deferred
+
+
+def _store_locally(payloads: list[dict]):
+    """``(failed, stored, unreachable)``: *unreachable* is the error that
+    stopped the attempt (everything from that event on is in *failed*)."""
     from .conf import alerts_settings
     from .services import record
 
     # The ids were minted in this process: it is their source.
     source = alerts_settings.SERVICE or "unknown"
-    ok = True
-    for payload in payloads:
+    stop = _unreachable_errors()
+    failed: list[dict] = []
+    stored: list[dict] = []
+    for index, payload in enumerate(payloads):
         try:
             record(**_as_record_kwargs(payload), source=source)
+        except stop as exc:
+            rest = payloads[index:]
+            for event in rest:
+                _note_reason(event, "store_failed")
+            return failed + rest, stored, exc
         except Exception:
             logger.warning("alerts: local store failed", exc_info=True)
-            ok = False
-    return ok
+            failed.append(payload)
+            _note_reason(payload, "store_failed")
+        else:
+            stored.append(payload)
+    return failed, stored, None
 
 
 def _as_record_kwargs(payload: dict) -> dict:
@@ -274,7 +380,9 @@ def _as_record_kwargs(payload: dict) -> dict:
     }
 
 
-def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
+def _report(
+    payloads: list[dict], *, respect_backoff: bool, force: bool = False, limit: int | None = None
+) -> bool:
     """Reporter mode: try the owner once, with everything the buffer holds.
 
     The batch goes up in chunks of the receiver's ``MAX_BATCH``; the first
@@ -294,9 +402,10 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
             return False
 
         batch = buffer.drain()
-        due, waiting = _due(batch)
+        due, waiting, early = _due(batch, force=force)
+        due, deferred = _bound(due, payloads, limit)
         undelivered = _send(due, MAX_BATCH) if due else []
-        delivered = _dispose(batch, due, undelivered, waiting, maximum)
+        delivered = _dispose(batch, due, undelivered, waiting + deferred, maximum, early)
     _maybe_digest_refused()
     _maybe_digest_parked()
     if not delivered:
@@ -304,20 +413,28 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
     return delivered
 
 
-def _due(batch: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Split *batch* into the events to attempt now and the events held one
-    by one whose next step of ``RETRY_BACKOFF`` has not come yet."""
+def _due(batch: list[dict], *, force: bool = False):
+    """``(due, waiting, early)``: the events to attempt now, the events held
+    one by one whose next step of ``RETRY_BACKOFF`` has not come yet, and —
+    with *force*, which attempts those too — the keys attempted early."""
     from ._delivery import _clock
 
     now = _clock()
-    due, waiting = [], []
+    due, waiting, early = [], [], set()
     for event in batch:
         state = buffer.held.get(_held_key(event))
-        (waiting if state is not None and now < state[2] else due).append(event)
-    return due, waiting
+        if state is not None and now < state[2]:
+            if force:
+                due.append(event)
+                early.add(_held_key(event))
+            else:
+                waiting.append(event)
+        else:
+            due.append(event)
+    return due, waiting, early
 
 
-def _dispose(batch, due, undelivered, waiting, maximum: int) -> bool:
+def _dispose(batch, due, undelivered, waiting, maximum: int, early=frozenset()) -> bool:
     """Put back what is still held, in the order of *batch*, and move the
     owner's state. True when nothing is held."""
     if not due:
@@ -331,7 +448,7 @@ def _dispose(batch, due, undelivered, waiting, maximum: int) -> bool:
         # goes again on its own step of RETRY_BACKOFF and is parked once its
         # bounds are spent.
         _mark_up()
-        keep = _park_overdue(undelivered) + waiting
+        keep = _park_overdue(undelivered, early) + waiting
     else:
         _mark_down()
         _schedule_retry()
@@ -597,7 +714,7 @@ def _note_reason(event: dict, reason: str) -> None:
     buffer.kept_reasons[_held_key(event)] = str(reason or "unknown")
 
 
-def _park_overdue(kept: list[dict]) -> list[dict]:
+def _park_overdue(kept: list[dict], early=frozenset()) -> list[dict]:
     """Count an attempt for each event kept one by one beside stored events,
     schedule its next one; park those past both bounds; return the rest, in
     order.
@@ -609,6 +726,8 @@ def _park_overdue(kept: list[dict]) -> list[dict]:
     digest. Only after ``PARK_AFTER_ATTEMPTS`` such attempts AND
     ``PARK_AFTER_MINUTES`` since the first, so neither a burst of captures
     nor one slow hour parks an event on its own; 0 for either never parks.
+    An attempt made before the event's step (*early*: a flush) counts nothing
+    and keeps its schedule.
     """
     from ._delivery import _clock
     from .conf import alerts_settings
@@ -619,6 +738,9 @@ def _park_overdue(kept: list[dict]) -> list[dict]:
     now = _clock()
     keep, parked = [], []
     for event in kept:
+        if _held_key(event) in early and _held_key(event) in buffer.held:
+            keep.append(event)
+            continue
         state = buffer.held.setdefault(_held_key(event), [now, 0, now])
         state[1] += 1
         state[2] = now + (backoff[min(state[1], len(backoff)) - 1] if backoff else 0.0)

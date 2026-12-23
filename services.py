@@ -64,14 +64,7 @@ def redact(context: dict | None) -> dict:
     """
     if not context:
         return {}
-    try:
-        from stapel_core.observability.conf import observability_settings
-
-        secret = frozenset(
-            str(f).lower() for f in (observability_settings.REDACT_FIELDS or ())
-        )
-    except Exception:  # pragma: no cover - a library must not need the setting
-        secret = frozenset()
+    secret = secret_names()
     from collections.abc import Mapping
 
     from .transport import _key
@@ -98,10 +91,35 @@ def redact(context: dict | None) -> dict:
     return _walk(context)
 
 
+#: Names redacted on top of core's ``REDACT_FIELDS``: the header and form
+#: names a request context carries. Compared after ``_normalise_name``.
+ALERTS_REDACT_FIELDS = (
+    "set-cookie", "x-api-key", "api-key", "secret_key", "proxy-authorization",
+    "x-auth-token", "x-csrftoken", "csrftoken", "sessionid", "session_id",
+    "accesstoken", "new_password", "password1", "password2",
+)
+
+
+def _normalise_name(name: str) -> str:
+    return str(name).lower().replace("-", "_")
+
+
+def secret_names() -> frozenset:
+    """Core's ``REDACT_FIELDS`` (read at call time) plus
+    ``ALERTS_REDACT_FIELDS``, normalised: lower case, ``-`` as ``_``."""
+    try:
+        from stapel_core.observability.conf import observability_settings
+
+        core = tuple(observability_settings.REDACT_FIELDS or ())
+    except Exception:  # pragma: no cover - a library must not need the setting
+        core = ()
+    return frozenset(_normalise_name(f) for f in (*core, *ALERTS_REDACT_FIELDS))
+
+
 #: Separators between the segments of a stringified composite key
 #: (``"('user', 'password')"``, ``"Cls.TOKEN"``, ``"user.password"``).
 #: ``_`` and ``-`` are part of a name: ``access_token`` is one segment.
-_KEY_SEGMENT_SEPARATOR = re.compile(r"[^a-z0-9_-]+")
+_KEY_SEGMENT_SEPARATOR = re.compile(r"[^a-z0-9_]+")
 #: Django's ``request.META`` spelling of a header (``HTTP_AUTHORIZATION``).
 _META_HEADER_PREFIX = "http_"
 
@@ -109,13 +127,14 @@ _META_HEADER_PREFIX = "http_"
 def is_secret_key(name: str, secret: frozenset) -> bool:
     """Whether a context key names a secret.
 
-    Exact, case-insensitive match against *secret* (core's rule), applied to
-    the whole key and to each segment of it, where segments are split on any
-    character other than a letter, digit, ``_`` or ``-``; a segment with
-    Django's ``HTTP_`` header prefix also matches without it. ``password_hint``
-    and ``passwords`` do not match ``password``.
+    Exact match against *secret* (``secret_names()``), ignoring case and
+    treating ``-`` as ``_``, applied to the whole key and to each segment of
+    it, where segments are split on any character other than a letter, digit,
+    ``_`` or ``-``; a segment with Django's ``HTTP_`` header prefix also
+    matches without it. ``password_hint`` and ``passwords`` do not match
+    ``password``.
     """
-    lowered = str(name).lower()
+    lowered = _normalise_name(name)
     candidates = [lowered, *(s for s in _KEY_SEGMENT_SEPARATOR.split(lowered) if s)]
     for candidate in candidates:
         if candidate in secret:
@@ -533,6 +552,8 @@ __all__ = [
     "find_issue",
     "redact",
     "is_secret_key",
+    "secret_names",
+    "ALERTS_REDACT_FIELDS",
     "mark_fixed",
     "set_status",
     "erase_subject",

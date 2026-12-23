@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import threading
 import time
 import urllib.error
@@ -206,24 +208,68 @@ def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
             return False
 
         batch = buffer.drain()
-        sent = 0
-        delivered = True
-        while sent < len(batch):
-            chunk = batch[sent:sent + MAX_BATCH]
-            if not _post(chunk):
-                delivered = False
-                break
-            sent += len(chunk)
-        if delivered:
+        undelivered = _send(batch, MAX_BATCH)
+        if not undelivered:
             _mark_up()
             return True
 
-        for item in batch[sent:]:
+        for item in undelivered:
             buffer.push(item, maximum)
         _mark_down()
         _schedule_retry()
     _maybe_fallback()
     return False
+
+
+#: ``_post``'s answer when the owner refused the CONTENT of the batch (400,
+#: 413, 422): repeating it cannot succeed, so it is bisected, not held.
+REJECTED = "rejected"
+_REJECTION_CODES = frozenset({400, 413, 422})
+_REJECTION_WARNING_INTERVAL = 60.0
+_last_rejection_warning = 0.0
+_rejected_since_warning = 0
+
+
+def _send(batch: list[dict], chunk_size: int) -> list[dict]:
+    """POST *batch* in chunks; return what is still undelivered, in order.
+
+    A chunk the owner refuses for its content is split in half and each half
+    sent again, down to the single event the owner will not take, which is
+    dropped and counted (``alerts_dropped_total{reason="rejected"}``). Any
+    other failure stops the attempt: that chunk and everything after it are
+    returned to be held.
+    """
+    pending = [batch[i:i + chunk_size] for i in range(0, len(batch), chunk_size)]
+    while pending:
+        chunk = pending.pop(0)
+        outcome = _post(chunk)
+        if outcome is REJECTED:
+            if len(chunk) == 1:
+                _drop_rejected(1)
+            else:
+                middle = len(chunk) // 2
+                pending[0:0] = [chunk[:middle], chunk[middle:]]
+            continue
+        if not outcome:
+            return [item for piece in (chunk, *pending) for item in piece]
+    return []
+
+
+def _drop_rejected(count: int) -> None:
+    global _last_rejection_warning, _rejected_since_warning
+    from ._delivery import record_dropped
+
+    record_dropped("rejected", count)
+    _rejected_since_warning += count
+    now = time.monotonic()
+    if now - _last_rejection_warning >= _REJECTION_WARNING_INTERVAL:
+        logger.warning(
+            "alerts: the owner refused %d event(s) as invalid since the last "
+            "warning; dropped them and delivered the rest of their batch",
+            _rejected_since_warning,
+        )
+        _last_rejection_warning = now
+        _rejected_since_warning = 0
 
 
 def hold(payloads: list[dict]) -> None:
@@ -258,6 +304,28 @@ JSON_SAFE_MAX_CHARS = 256_000
 
 TRUNCATED = "<truncated>"
 
+#: Characters no receiver and no store accepts in text: NUL (DRF's CharField,
+#: PostgreSQL text and jsonb) and lone surrogates (DRF's CharField, UTF-8).
+_UNSAFE_TEXT = re.compile("[\x00\ud800-\udfff]")
+_REPLACEMENT = "\ufffd"
+
+
+def clean_text(text) -> str:
+    """*text* as a plain ``str`` with NULs and lone surrogates replaced."""
+    text = str.__str__(text) if isinstance(text, str) else str(text)
+    return _UNSAFE_TEXT.sub(_REPLACEMENT, text)
+
+
+def finite(number: float):
+    """A float JSON can carry: a non-finite one as ``"NaN"`` / ``"Infinity"``
+    / ``"-Infinity"`` (strict JSON has no literal for them)."""
+    number = float(number)
+    if math.isfinite(number):
+        return number
+    if math.isnan(number):
+        return "NaN"
+    return "Infinity" if number > 0 else "-Infinity"
+
 
 def json_safe(value):
     """A JSON-encodable, bounded deep copy of *value*, walked, never flattened.
@@ -288,7 +356,7 @@ class _Walker:
         self.path: set[int] = set()
 
     def _text(self, text: str) -> str:
-        text = str.__str__(text)
+        text = clean_text(text)
         room = max(0, min(JSON_SAFE_MAX_STRING, JSON_SAFE_MAX_CHARS - self.chars))
         if len(text) > room:
             text = text[:room] + TRUNCATED
@@ -297,7 +365,9 @@ class _Walker:
 
     def walk(self, value, depth: int):
         self.nodes += 1
-        if value is None or isinstance(value, (bool, int, float)):
+        if isinstance(value, float):
+            return finite(value)
+        if value is None or isinstance(value, (bool, int)):
             return value
         if isinstance(value, str):
             return self._text(value)
@@ -327,7 +397,7 @@ class _Walker:
             return {TRUNCATED: "<unreadable>"}
         out = {}
         for k, v in pairs:
-            key = _key(k)
+            key = clean_text(_key(k))
             if self._room() <= 0 or self.chars + len(key) >= JSON_SAFE_MAX_CHARS:
                 self._mark(out)
                 break
@@ -418,10 +488,19 @@ def _leaf(value) -> str:
     import datetime
     import decimal
     import enum
+    import ipaddress
     import pathlib
     import uuid
 
     try:
+        from django.utils.functional import Promise
+    except Exception:  # pragma: no cover - Django is a dependency
+        Promise = ()
+    try:
+        if Promise and isinstance(value, Promise):
+            return str(value)
+        if isinstance(value, (ipaddress._BaseAddress, ipaddress._BaseNetwork)):
+            return str(value)
         if isinstance(value, enum.Enum):
             return f"{type(value).__name__}.{value.name}"
         if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
@@ -440,26 +519,85 @@ def _leaf(value) -> str:
 
 
 def _encode(batch: list[dict]) -> bytes:
+    """The ``POST /report`` body. Strict JSON (``allow_nan=False``): the
+    receiver's parser refuses ``NaN``/``Infinity`` for the whole batch."""
     try:
-        return json.dumps({"events": batch}).encode("utf-8")
+        return json.dumps({"events": batch}, allow_nan=False).encode("utf-8")
     except Exception:
         # One event json cannot encode must not cost the others drained with
         # it: sanitise per event and send them all. Per field, so the copy's
         # budget never cuts a trace or a message.
-        return json.dumps({"events": [_safe_event(event) for event in batch]}).encode("utf-8")
+        return json.dumps(
+            {"events": [_safe_event(event) for event in batch]}, allow_nan=False
+        ).encode("utf-8")
 
 
 def _safe_event(event) -> dict:
     if not isinstance(event, dict):
         return json_safe(event)
-    return {
-        _key(k): v if v is None or isinstance(v, (str, bool, int, float)) else json_safe(v)
-        for k, v in event.items()
-    }
+    return {clean_text(_key(k)): _safe_field(v) for k, v in event.items()}
 
 
-def _post(batch: list[dict]) -> bool:
-    """POST the batch to the owner, once. Never raises, never sleeps."""
+def _safe_field(value):
+    if isinstance(value, float):
+        return finite(value)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, str):
+        return clean_text(value)
+    return json_safe(value)
+
+
+#: ``ReportEventSerializer`` fields that are text, and the ones of them that
+#: may not be blank (with the default the store would use).
+_TEXT_FIELDS = (
+    "message", "trace", "service", "release", "request_path", "trace_id", "exc_class",
+)
+_VOCABULARY_DEFAULTS = {"level": "error", "kind": "manual", "environment": "production"}
+
+
+def wire_event(payload: dict) -> dict:
+    """*payload* made acceptable to the receiver's ``ReportEventSerializer``
+    and to the store, field by field — so a locally produced event can never
+    be the one that gets a batch refused.
+
+    Text fields: plain ``str``, NULs and lone surrogates replaced (lengths are
+    the store's to fit, deliberately unbounded on the wire). ``level`` /
+    ``kind`` / ``environment``: non-blank, else the store's default.
+    ``user_id``: a uuid string or None (a host whose user ids are integers
+    has no uuid to link). ``occurrences``: an int >= 1. ``context`` is the
+    caller's: ``capture()`` hands it over already walked by ``json_safe``
+    (finite numbers, clean text, bounded).
+    """
+    import uuid
+
+    event = dict(payload)
+    for name in _TEXT_FIELDS:
+        if name in event:
+            event[name] = clean_text(event[name] if event[name] is not None else "")
+    for name, default in _VOCABULARY_DEFAULTS.items():
+        value = clean_text(event.get(name) or "")
+        event[name] = value if value.strip() else default
+    user_id = event.get("user_id")
+    if user_id is not None:
+        try:
+            event["user_id"] = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            event["user_id"] = None
+    try:
+        event["occurrences"] = max(1, int(event.get("occurrences", 1) or 1))
+    except (TypeError, ValueError):
+        event["occurrences"] = 1
+    return event
+
+
+def _post(batch: list[dict]):
+    """POST the batch to the owner, once. Never raises, never sleeps.
+
+    True when stored, ``REJECTED`` when the owner refused its content, False
+    for anything a later attempt could get through (a key, a rate limit, a
+    5xx, the network).
+    """
     from .conf import alerts_settings
 
     url = (alerts_settings.OWNER_URL or "").rstrip("/") + REPORT_PATH
@@ -487,10 +625,12 @@ def _post(batch: list[dict]) -> bool:
                 return True
             logger.warning("alerts: owner answered %s", response.status)
     except urllib.error.HTTPError as exc:
-        # 4xx is OUR fault and will not become right by being repeated — a
-        # rejected key stays rejected. The batch waits in the buffer on the
-        # backoff schedule and reaches the fallback, which is what makes the
-        # misconfiguration visible instead of a retry storm.
+        if exc.code in _REJECTION_CODES:
+            return REJECTED
+        # A refused key or a rate limit is not the content's fault: the batch
+        # waits in the buffer on the backoff schedule and reaches the
+        # fallback, which makes the misconfiguration visible instead of a
+        # retry storm.
         if 400 <= exc.code < 500:
             logger.warning("alerts: owner refused the report (%s)", exc.code)
         else:

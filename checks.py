@@ -9,6 +9,7 @@ from django.core.checks import Error, Warning, register
 
 E_NO_SERVICE = "stapel_alerts.E001"
 E_REPORTER_NO_KEY = "stapel_alerts.E002"
+E_OWNER_RESOLVES_AS_REPORTER = "stapel_alerts.E003"
 W_NO_FALLBACK = "stapel_alerts.W001"
 W_OWNER_URL_IN_OWNER_MODE = "stapel_alerts.W002"
 W_WATCHDOG_NOT_SCHEDULED = "stapel_alerts.W003"
@@ -31,6 +32,22 @@ def check_alerts_configuration(app_configs, **kwargs):
                 "how an issue is routed, filtered and closed; a tracker whose "
                 "rows nobody can attribute is a log file with a database bill.",
                 id=E_NO_SERVICE,
+            )
+        )
+
+    auto = (alerts_settings.MODE or "auto").lower() not in ("owner", "reporter")
+    if mode == "reporter" and auto and serves_report_endpoint():
+        issues.append(
+            Error(
+                "This process serves the alerts report endpoint (it is the "
+                'alerts owner), but MODE is "auto" and OWNER_URL is set, so it '
+                "resolves as a REPORTER: its own alerts go over HTTP to "
+                "OWNER_URL instead of into its store, and the GDPR provider for "
+                "the rows it holds is not registered.",
+                hint='Set STAPEL_ALERTS["MODE"] = "owner" in this service. '
+                "An OWNER_URL inherited from a shared fleet environment is the "
+                "usual cause.",
+                id=E_OWNER_RESOLVES_AS_REPORTER,
             )
         )
 
@@ -121,6 +138,37 @@ def check_watchdog_is_scheduled(app_configs, **kwargs):
     ]
 
 
+def serves_report_endpoint(urlconf=None) -> bool:
+    """Whether the URLconf mounts ``ReportView`` (or a subclass).
+
+    Read from ``ROOT_URLCONF``; a per-request ``request.urlconf`` (host-based
+    routing) is not seen.
+    """
+    try:
+        from django.urls import URLPattern, URLResolver, get_resolver
+
+        from .views import ReportView
+    except Exception:  # pragma: no cover - a broken install is another check's job
+        return False
+
+    def _walk(patterns) -> bool:
+        for pattern in patterns:
+            if isinstance(pattern, URLResolver):
+                if _walk(pattern.url_patterns):
+                    return True
+            elif isinstance(pattern, URLPattern):
+                view_class = getattr(pattern.callback, "view_class", None)
+                if isinstance(view_class, type) and issubclass(view_class, ReportView):
+                    return True
+        return False
+
+    try:
+        return _walk(get_resolver(urlconf).url_patterns)
+    except Exception:
+        # An unimportable URLconf is Django's own check (urls.E004 & co).
+        return False
+
+
 def _fallback_configured(alerts_settings) -> bool:
     notify = alerts_settings.NOTIFY
     if callable(notify):
@@ -136,6 +184,8 @@ __all__ = [
     "check_watchdog_is_scheduled",
     "E_NO_SERVICE",
     "E_REPORTER_NO_KEY",
+    "E_OWNER_RESOLVES_AS_REPORTER",
+    "serves_report_endpoint",
     "W_NO_FALLBACK",
     "W_OWNER_URL_IN_OWNER_MODE",
     "W_WATCHDOG_NOT_SCHEDULED",

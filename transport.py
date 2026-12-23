@@ -244,20 +244,56 @@ def _hold(payloads: list[dict], maximum: int) -> None:
     record_dropped("buffer_full", dropped)
 
 
-def json_safe(value):
-    """A JSON-encodable deep copy of *value*.
+#: How deep json_safe walks before a value becomes a marker.
+JSON_SAFE_MAX_DEPTH = 32
 
-    Objects json cannot encode become their ``repr``; a structure that still
-    cannot be encoded (a cycle, a non-string key that is not a scalar) is
-    kept as one ``repr`` string. Never raises.
+
+def json_safe(value):
+    """A JSON-encodable deep copy of *value*, walked, never flattened.
+
+    Containers are rebuilt: dict keys become strings (``str(k)``), lists,
+    tuples and sets become lists; a container already on the current path is
+    ``"<cycle>"`` and one past ``JSON_SAFE_MAX_DEPTH`` is ``"<deep>"``. Only a
+    LEAF json cannot encode becomes its ``repr``. Keys survive, which is what
+    lets the store redact by key name. Never raises.
     """
-    try:
-        return json.loads(json.dumps(value, default=repr))
-    except Exception:
+    return _walk(value, 0, set())
+
+
+def _walk(value, depth: int, path: set):
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        marker = id(value)
+        if marker in path:
+            return "<cycle>"
+        if depth >= JSON_SAFE_MAX_DEPTH:
+            return "<deep>"
+        path.add(marker)
         try:
-            return {"unserialisable": repr(value)[:4000]}
-        except Exception:
-            return {"unserialisable": "<unrepresentable>"}
+            if isinstance(value, dict):
+                return {
+                    (k if isinstance(k, str) else _key(k)): _walk(v, depth + 1, path)
+                    for k, v in list(value.items())
+                }
+            return [_walk(v, depth + 1, path) for v in list(value)]
+        finally:
+            path.discard(marker)
+    return _leaf(value)
+
+
+def _key(key) -> str:
+    try:
+        return str(key)
+    except Exception:
+        return _leaf(key)
+
+
+def _leaf(value) -> str:
+    try:
+        return repr(value)[:4000]
+    except Exception:
+        return f"<unrepresentable {type(value).__name__}>"
 
 
 def _encode(batch: list[dict]) -> bytes:

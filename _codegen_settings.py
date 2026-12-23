@@ -9,6 +9,24 @@ their INSTALLED_APPS or their mock configuration (contract-pipeline.md §3).
 from __future__ import annotations
 
 
+def test_database() -> dict:
+    """SQLite in memory by default; PostgreSQL when ``STAPEL_ALERTS_TEST_DB``
+    is ``postgres``, from the libpq environment (``PGHOST``, ``PGPORT``,
+    ``PGUSER``, ``PGPASSWORD``, ``PGDATABASE``)."""
+    import os
+
+    if os.environ.get("STAPEL_ALERTS_TEST_DB", "sqlite").strip().lower() in ("postgres", "postgresql"):
+        return {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.environ.get("PGDATABASE", "alerts"),
+            "USER": os.environ.get("PGUSER", "postgres"),
+            "PASSWORD": os.environ.get("PGPASSWORD", ""),
+            "HOST": os.environ.get("PGHOST", "127.0.0.1"),
+            "PORT": os.environ.get("PGPORT", "5432"),
+        }
+    return {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+
+
 def settings_kwargs(
     *,
     root_urlconf: str = "stapel_alerts.tests.urls",
@@ -48,12 +66,7 @@ def settings_kwargs(
             "stapel_alerts",
         ],
         AUTH_USER_MODEL="users.User",
-        DATABASES={
-            "default": {
-                "ENGINE": "django.db.backends.sqlite3",
-                "NAME": ":memory:",
-            }
-        },
+        DATABASES={"default": test_database()},
         DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
         USE_TZ=True,
         ROOT_URLCONF=root_urlconf,
@@ -74,7 +87,14 @@ def settings_kwargs(
             # everywhere else it must not swallow the second event of a test.
             "RATE_LIMIT": 1000,
         },
+        # Every app is synced from its models, not migrated: core's users app
+        # has no migrations here, and PostgreSQL refuses its FK to auth_group
+        # when auth is migrated after it (SQLite does not check at creation).
         MIGRATION_MODULES={
+            "auth": None,
+            "contenttypes": None,
+            "sessions": None,
+            "admin": None,
             "users": None,
             "alerts": None,
         },

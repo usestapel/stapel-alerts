@@ -104,3 +104,38 @@ def sent_fallback(monkeypatch):
     monkeypatch.setattr("stapel_alerts.fallback.notify", _notify)
     monkeypatch.setattr("stapel_alerts.transport.notify", _notify, raising=False)
     return sent
+
+
+def _on_postgres() -> bool:
+    from django.db import connection
+
+    return connection.vendor == "postgresql"
+
+
+def pytest_collection_modifyitems(config, items):
+    """Every database test is transactional.
+
+    Delivery runs on a background thread with its own database connection
+    (stapel_alerts._delivery), so a test transaction that is rolled back at
+    the end cannot contain what the worker wrote — a row filed by a WARNING
+    in one test would still be there in the next. A transactional test
+    truncates instead, whichever connection wrote. A test that needs the
+    rollback itself says ``django_db(transaction=False)`` and captures nothing.
+    """
+    if not _on_postgres():
+        # PostgreSQL-only tests read pg_stat_activity. Deselected, not
+        # skipped, and counted in the summary; the PostgreSQL CI job runs
+        # `pytest -m postgres`, which fails if none were collected.
+        kept = [item for item in items if item.get_closest_marker("postgres") is None]
+        if len(kept) != len(items):
+            config.hook.pytest_deselected(
+                items=[item for item in items if item.get_closest_marker("postgres")]
+            )
+            items[:] = kept
+    for item in items:
+        marker = item.get_closest_marker("django_db")
+        if marker is not None and "transaction" not in marker.kwargs:
+            item.add_marker(
+                pytest.mark.django_db(*marker.args, **{**marker.kwargs, "transaction": True}),
+                append=False,
+            )

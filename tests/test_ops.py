@@ -141,6 +141,8 @@ def test_a_reporter_without_a_fallback_is_warned(settings):
 
 
 def test_a_properly_configured_reporter_is_clean(settings):
+    # A reporter does not mount the store (the suite's own URLconf does).
+    settings.ROOT_URLCONF = "stapel_alerts.tests.urls_reporter"
     settings.STAPEL_ALERTS = {
         "SERVICE": "s", "OWNER_URL": "https://owner", "SERVICE_KEY": "k",
         "FALLBACK": {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"},

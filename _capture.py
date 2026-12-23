@@ -6,13 +6,17 @@
     capture("STT provider exhausted", level="error", context={"provider": "x"})
 
 Where it goes is a deployment question this module answers, not a caller
-question: :func:`capture` builds the payload and hands it to the transport the
-process is configured for — the local store when this process is the alerts
-owner, HTTP-with-a-service-key when it is a reporter. A library calling
-``capture`` does not learn the topology, which is what makes the same call
-correct in a monolith and in a microservice.
+question: :func:`capture` builds the payload and hands it to the process's
+delivery worker (``_delivery``), which passes it to the transport the process
+is configured for — the local store when this process is the alerts owner,
+HTTP-with-a-service-key when it is a reporter. A library calling ``capture``
+does not learn the topology, which is what makes the same call correct in a
+monolith and in a microservice.
 
-Two invariants:
+Three invariants:
+
+* **it never blocks on delivery.** The hand-off is a bounded, non-blocking
+  append; an unreachable owner costs the caller nothing.
 
 * **it never raises.** Every caller is on a failure path. An alert store that
   turns a handled failure into an unhandled one has made the outage worse, and
@@ -28,6 +32,7 @@ import logging
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 
 from . import normalise as norm
 from .ignore import is_ignored
@@ -77,6 +82,10 @@ class _RateLimiter:
     def reset(self) -> None:
         with self._lock:
             self._state.clear()
+
+    def after_fork(self) -> None:
+        """A forked child must not inherit a lock held by a parent thread."""
+        self._lock = threading.Lock()
 
 
 _limiter = _RateLimiter()
@@ -149,7 +158,7 @@ def _capture(
     exc_info,
 ) -> bool:
     from .conf import alerts_settings
-    from .transport import send
+    from .transport import json_safe
 
     if isinstance(exc_or_message, BaseException):
         trace = _trace_of(exc_or_message)
@@ -198,15 +207,26 @@ def _capture(
         "kind": kind,
         "environment": alerts_settings.ENVIRONMENT,
         "release": alerts_settings.RELEASE,
-        "context": context or {},
+        # A JSON-safe deep copy, taken now: the payload is delivered later,
+        # and a caller that keeps using its dict must not rewrite the alert.
+        "context": json_safe(context or {}),
         "request_path": request_path,
         "trace_id": trace_id,
         "user_id": str(user_id) if user_id else None,
         "occurrences": occurrences,
         "exc_class": exc_class,
+        # Set here, not on arrival: a queued or buffered event keeps the time
+        # it happened, and the difference says how long the store was blind.
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
     }
-    send(payload)
-    return True
+    if str(alerts_settings.DELIVERY or "async").lower() == "sync":
+        from .transport import send
+
+        send(payload)
+        return True
+    from ._delivery import enqueue
+
+    return enqueue(payload)
 
 
 def _current_trace_id() -> str:
@@ -223,4 +243,14 @@ def _current_trace_id() -> str:
         return ""
 
 
-__all__ = ["capture", "reset_rate_limit"]
+def flush(timeout: float = 2.0) -> bool:
+    """Wait at most *timeout* seconds for what was captured to be delivered.
+
+    True when everything reached a store. See ``_delivery.flush``.
+    """
+    from ._delivery import flush as _flush
+
+    return _flush(timeout)
+
+
+__all__ = ["capture", "flush", "reset_rate_limit"]

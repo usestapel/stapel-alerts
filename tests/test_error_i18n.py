@@ -35,6 +35,8 @@ import io
 import os
 from pathlib import Path
 
+import pytest
+
 from django.core.management import call_command
 
 from stapel_core.i18n import (
@@ -242,6 +244,7 @@ def test_the_two_parameterised_keys_really_carry_their_params():
     assert set(params_of(source["error.400.alerts_status_not_settable"])) == {"status"}
 
 
+@pytest.mark.contract_drift
 def test_error_reference_matches_a_fresh_regeneration(tmp_path):
     """The committed reference is what the generator produces TODAY."""
     for lang in LANGUAGES:

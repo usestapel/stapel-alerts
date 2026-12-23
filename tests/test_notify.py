@@ -169,6 +169,7 @@ def test_a_regression_recorded_through_the_store_reaches_the_channel(
     assert "regressed" in sent_fallback[0][0]
 
 
+@pytest.mark.django_db(transaction=False)
 def test_a_rolled_back_capture_notifies_nobody(
     settings, sent_fallback, django_capture_on_commit_callbacks
 ):

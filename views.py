@@ -310,6 +310,7 @@ class ReportView(_AlertsView):
         events = (request.data or {}).get("events")
         if not isinstance(events, list):
             return StapelErrorResponse(400, ERR_400_INVALID_REPORT)
+        _notice_own_reports(events)
         if len(events) > MAX_BATCH:
             return StapelErrorResponse(400, ERR_400_BATCH_TOO_LARGE, {"max": MAX_BATCH})
 
@@ -382,6 +383,38 @@ class ReportView(_AlertsView):
         if getattr(user, "is_staff", False):
             return None
         return StapelErrorResponse(401, ERR_401_SERVICE_KEY_REQUIRED)
+
+
+#: Set once this process has said it receives reports from itself.
+_own_report_noticed = False
+
+
+def _notice_own_reports(events: list) -> None:
+    """One log line when this owner receives events claiming its own name.
+
+    An owner whose environment carries the fleet's OWNER_URL resolves as a
+    reporter under ``MODE="auto"`` and posts its alerts to itself. The events
+    are stored here either way; the line names the cause. Once per process.
+    """
+    global _own_report_noticed
+    if _own_report_noticed:
+        return
+    from .conf import alerts_settings
+    from .transport import resolve_mode
+
+    own = alerts_settings.SERVICE
+    if not own or resolve_mode() != "reporter":
+        return
+    if any(isinstance(e, dict) and e.get("service") == own for e in events):
+        _own_report_noticed = True
+        logger.warning(
+            "alerts: this owner (SERVICE=%r) received a report from its own "
+            "service name: it resolves as a reporter because OWNER_URL is set "
+            'and MODE is "auto", so it posts its alerts to itself over HTTP. '
+            'Set STAPEL_ALERTS["MODE"] = "owner" here (system check %s).',
+            own,
+            "stapel_alerts.W004",
+        )
 
 
 def _record_kwargs(payload: dict) -> dict:

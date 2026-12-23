@@ -11,12 +11,17 @@ be unavailable:
 
 1. **in-process** (owner mode) — a function call into ``services.record``.
 2. **HTTP** (reporter mode) — ``POST {OWNER_URL}/alerts/api/v1/report`` with
-   ``X-Service-Key``, retried with backoff.
+   ``X-Service-Key``, one attempt per delivery.
 3. **buffer + fallback** — when the owner cannot be reached, the payload is
-   held in a bounded in-memory buffer and retried on the next capture; once
-   the owner has been down for ``FALLBACK_AFTER_MINUTES``, the buffer is
-   digested to the NOTIFY seam (Telegram by default), so a dead alert store
-   is loud instead of silent.
+   held in a bounded in-memory buffer and retried on the ``RETRY_BACKOFF``
+   schedule (or with the next event); once the owner has been down for
+   ``FALLBACK_AFTER_MINUTES``, the buffer is digested to the NOTIFY seam
+   (Telegram by default), so a dead alert store is loud instead of silent.
+
+Who calls this: the delivery worker (``_delivery``), never the caller of
+``capture()`` — unless ``DELIVERY = "sync"``. The backoff is state on the
+buffer ("no attempt before T"), not a sleep, so even the sync path never
+waits out a schedule in a caller's thread.
 
 The buffer is bounded and drops OLDEST first. A reporter that ran out of
 memory holding alerts about an outage would be a second outage.
@@ -53,7 +58,8 @@ def resolve_mode() -> str:
 
 
 class _Buffer:
-    """Bounded FIFO of payloads waiting for an owner that is not answering."""
+    """Bounded FIFO of payloads waiting for an owner that is not answering,
+    and the retry state of the current outage."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -63,13 +69,26 @@ class _Buffer:
         self.down_since: float | None = None
         #: When the last fallback digest was sent, so it is not re-sent per event.
         self.last_fallback: float = 0.0
+        #: Consecutive failed attempts; indexes RETRY_BACKOFF.
+        self.failures = 0
+        #: No attempt before this (``_delivery._clock`` time). 0 = any time.
+        self.next_attempt_at: float = 0.0
 
-    def push(self, payload: dict, maximum: int) -> None:
+    def push(self, payload: dict, maximum: int) -> int:
+        """Append; return how many of the oldest were dropped to fit."""
+        dropped = 0
         with self._lock:
             self._items.append(payload)
             while len(self._items) > maximum:
                 self._items.popleft()
                 self._dropped += 1
+                dropped += 1
+        return dropped
+
+    def count_dropped(self, count: int) -> None:
+        """Drops that happened before the buffer (a full delivery queue)."""
+        with self._lock:
+            self._dropped += count
 
     def drain(self) -> list[dict]:
         with self._lock:
@@ -95,16 +114,36 @@ class _Buffer:
             self._dropped = 0
             self.down_since = None
             self.last_fallback = 0.0
+            self.failures = 0
+            self.next_attempt_at = 0.0
+
+    def after_fork(self) -> None:
+        """A forked child: a fresh lock, and none of the parent's backlog."""
+        self._lock = threading.Lock()
+        self.reset()
 
 
 buffer = _Buffer()
 
+#: Serialises reporter deliveries, so the sync path and the worker never
+#: interleave a drain and a re-buffer.
+_report_lock = threading.Lock()
+
 
 def send(payload: dict) -> bool:
-    """Route one captured payload. Returns whether it reached a store."""
+    """Deliver one payload in the caller's thread (``DELIVERY = "sync"``).
+
+    Returns whether it reached a store. Inside a backoff window a reporter
+    only buffers it.
+    """
+    return deliver([payload], respect_backoff=True)
+
+
+def deliver(payloads: list[dict], *, respect_backoff: bool) -> bool:
+    """Route *payloads* to the store this process is configured for."""
     if resolve_mode() == "owner":
-        return _store_locally([payload])
-    return _report(payload)
+        return _store_locally(payloads)
+    return _report(payloads, respect_backoff=respect_backoff)
 
 
 def _store_locally(payloads: list[dict]) -> bool:
@@ -149,25 +188,125 @@ def _as_record_kwargs(payload: dict) -> dict:
     }
 
 
-def _report(payload: dict) -> bool:
-    """Reporter mode: try the owner, with everything the buffer has been holding."""
+def _report(payloads: list[dict], *, respect_backoff: bool) -> bool:
+    """Reporter mode: try the owner once, with everything the buffer holds.
+
+    The batch goes up in chunks of the receiver's ``MAX_BATCH``; the first
+    failed chunk stops the attempt and it and everything after it go back
+    into the buffer, in order.
+    """
+    from ._delivery import _clock
     from .conf import alerts_settings
+    from .serializers import MAX_BATCH
 
-    batch = buffer.drain() + [payload]
-    if _post(batch):
-        _mark_up()
-        return True
-
-    _mark_down()
     maximum = int(alerts_settings.BUFFER_MAX)
-    for item in batch:
-        buffer.push(item, maximum)
+    with _report_lock:
+        _hold(payloads, maximum)
+        if respect_backoff and _clock() < buffer.next_attempt_at:
+            return False
+
+        batch = buffer.drain()
+        sent = 0
+        delivered = True
+        while sent < len(batch):
+            chunk = batch[sent:sent + MAX_BATCH]
+            if not _post(chunk):
+                delivered = False
+                break
+            sent += len(chunk)
+        if delivered:
+            _mark_up()
+            return True
+
+        for item in batch[sent:]:
+            buffer.push(item, maximum)
+        _mark_down()
+        _schedule_retry()
     _maybe_fallback()
     return False
 
 
+def hold(payloads: list[dict]) -> None:
+    """Keep *payloads* in the outage buffer without an attempt (a backoff
+    window is open)."""
+    from .conf import alerts_settings
+
+    with _report_lock:
+        _hold(payloads, int(alerts_settings.BUFFER_MAX))
+
+
+def _hold(payloads: list[dict], maximum: int) -> None:
+    from ._delivery import record_dropped
+
+    dropped = 0
+    for item in payloads:
+        dropped += buffer.push(item, maximum)
+    record_dropped("buffer_full", dropped)
+
+
+#: How deep json_safe walks before a value becomes a marker.
+JSON_SAFE_MAX_DEPTH = 32
+
+
+def json_safe(value):
+    """A JSON-encodable deep copy of *value*, walked, never flattened.
+
+    Containers are rebuilt: dict keys become strings (``str(k)``), lists,
+    tuples and sets become lists; a container already on the current path is
+    ``"<cycle>"`` and one past ``JSON_SAFE_MAX_DEPTH`` is ``"<deep>"``. Only a
+    LEAF json cannot encode becomes its ``repr``. Keys survive, which is what
+    lets the store redact by key name. Never raises.
+    """
+    return _walk(value, 0, set())
+
+
+def _walk(value, depth: int, path: set):
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        marker = id(value)
+        if marker in path:
+            return "<cycle>"
+        if depth >= JSON_SAFE_MAX_DEPTH:
+            return "<deep>"
+        path.add(marker)
+        try:
+            if isinstance(value, dict):
+                return {
+                    (k if isinstance(k, str) else _key(k)): _walk(v, depth + 1, path)
+                    for k, v in list(value.items())
+                }
+            return [_walk(v, depth + 1, path) for v in list(value)]
+        finally:
+            path.discard(marker)
+    return _leaf(value)
+
+
+def _key(key) -> str:
+    try:
+        return str(key)
+    except Exception:
+        return _leaf(key)
+
+
+def _leaf(value) -> str:
+    try:
+        return repr(value)[:4000]
+    except Exception:
+        return f"<unrepresentable {type(value).__name__}>"
+
+
+def _encode(batch: list[dict]) -> bytes:
+    try:
+        return json.dumps({"events": batch}).encode("utf-8")
+    except Exception:
+        # One event json cannot encode must not cost the others drained with
+        # it: sanitise per event and send them all.
+        return json.dumps({"events": [json_safe(event) for event in batch]}).encode("utf-8")
+
+
 def _post(batch: list[dict]) -> bool:
-    """POST the batch to the owner, retrying with backoff. Never raises."""
+    """POST the batch to the owner, once. Never raises, never sleeps."""
     from .conf import alerts_settings
 
     url = (alerts_settings.OWNER_URL or "").rstrip("/") + REPORT_PATH
@@ -178,14 +317,10 @@ def _post(batch: list[dict]) -> bool:
         # which is what sends the payload to the buffer and then to Telegram.
         return False
 
-    body = json.dumps({"events": batch}).encode("utf-8")
-    timeout = float(alerts_settings.TIMEOUT_SECONDS)
-    backoff = list(alerts_settings.RETRY_BACKOFF or [])
-
-    for attempt in range(len(backoff) + 1):
+    try:
         request = urllib.request.Request(
             url,
-            data=body,
+            data=_encode(batch),
             method="POST",
             headers={
                 "Content-Type": "application/json",
@@ -193,31 +328,55 @@ def _post(batch: list[dict]) -> bool:
                 SERVICE_KEY_HEADER: key,
             },
         )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                if 200 <= response.status < 300:
-                    return True
-                logger.warning("alerts: owner answered %s", response.status)
-        except urllib.error.HTTPError as exc:
-            # 4xx is OUR fault and will not become right by being retried —
-            # a rejected key stays rejected. Stop and let the buffer + the
-            # fallback carry it, which is also what makes the misconfiguration
-            # visible instead of turning it into a retry storm.
-            if 400 <= exc.code < 500:
-                logger.warning("alerts: owner refused the report (%s)", exc.code)
-                return False
+        timeout = float(alerts_settings.TIMEOUT_SECONDS)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if 200 <= response.status < 300:
+                return True
+            logger.warning("alerts: owner answered %s", response.status)
+    except urllib.error.HTTPError as exc:
+        # 4xx is OUR fault and will not become right by being repeated — a
+        # rejected key stays rejected. The batch waits in the buffer on the
+        # backoff schedule and reaches the fallback, which is what makes the
+        # misconfiguration visible instead of a retry storm.
+        if 400 <= exc.code < 500:
+            logger.warning("alerts: owner refused the report (%s)", exc.code)
+        else:
             logger.warning("alerts: owner error %s", exc.code)
-        except Exception as exc:
-            logger.warning("alerts: owner unreachable (%s)", exc)
-
-        if attempt < len(backoff):
-            time.sleep(backoff[attempt])
+    except Exception as exc:
+        logger.warning("alerts: owner unreachable (%s)", exc)
     return False
+
+
+def _schedule_retry() -> None:
+    """After a failure: no attempt before the next step of RETRY_BACKOFF.
+
+    The last step repeats for as long as the outage lasts. An empty schedule
+    means no timer: the held events go up with the next event or flush.
+    """
+    from ._delivery import _clock
+    from .conf import alerts_settings
+
+    backoff = [float(step) for step in (alerts_settings.RETRY_BACKOFF or [])]
+    buffer.failures += 1
+    if not backoff:
+        buffer.next_attempt_at = 0.0
+        return
+    step = backoff[min(buffer.failures - 1, len(backoff) - 1)]
+    buffer.next_attempt_at = _clock() + step
+
+
+def retry_timer_armed() -> bool:
+    """Whether held events are due for a retry on the clock alone."""
+    from .conf import alerts_settings
+
+    return bool(alerts_settings.RETRY_BACKOFF) and buffer.failures > 0
 
 
 def _mark_up() -> None:
     buffer.down_since = None
     buffer.last_fallback = 0.0
+    buffer.failures = 0
+    buffer.next_attempt_at = 0.0
 
 
 def _mark_down() -> None:
@@ -265,12 +424,23 @@ def _maybe_fallback() -> None:
 
 
 def reset() -> None:
-    """Forget the buffer and the outage clock. For tests and worker reload."""
+    """Stop the delivery worker, forget the queue, the buffer and the outage
+    clock. For tests and worker reload."""
+    from ._delivery import stop
+
+    stop()
     buffer.reset()
+
+
+def _after_fork_in_child() -> None:
+    global _report_lock
+    _report_lock = threading.Lock()
+    buffer.after_fork()
 
 
 __all__ = [
     "send",
+    "deliver",
     "resolve_mode",
     "buffer",
     "reset",

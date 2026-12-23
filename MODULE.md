@@ -22,7 +22,8 @@
   `deliver_to_subscribers`. All wired in `AppConfig.ready()`.
 - **Two reporting paths** — in-process when this service owns the store, HTTP
   with `X-Service-Key` when it does not, plus a bounded buffer, backoff retry
-  and a Telegram fallback.
+  and a Telegram fallback. Both run on a background delivery worker;
+  `capture()` only enqueues.
 - **An API for agents** — list/detail/patch/fix, JSON only, ETag, stable ids.
 - **Notifications, metrics, retention, GDPR erasure, Sentry export.**
 
@@ -112,6 +113,41 @@ hides a live bug behind one marked fixed, and that failure is silent.
   transaction. Creating an `Issue` or an `ErrorEvent` directly skips all five.
 - **`capture()` cannot raise, and is re-entrancy guarded.** Every caller is on
   a failure path.
+- **`capture()` never blocks on delivery (`_delivery`).** It appends to a
+  bounded queue (`QUEUE_MAX`, full = the new event is dropped, counted in
+  `alerts_dropped_total` and the digest, one throttled WARNING) and returns.
+  One daemon thread per process delivers in both modes, with the re-entrancy
+  flag raised (an ERROR logged while delivering files nothing) and, in owner
+  mode, `close_old_connections()` around the store; the worker's own
+  connection is closed as soon as the queue is empty and when the worker
+  stops, so an idle process holds no backend whatever `CONN_MAX_AGE` says.
+  Because the store is written outside the caller's transaction, an alert
+  raised inside a transaction that later rolls back is kept. The caller's
+  `context` is copied at capture time by a walk (`transport.json_safe`):
+  keys become strings, cycles `"<cycle>"`, only LEAF objects become `repr`.
+  Never flatten a container into one string — redaction (`services.redact`,
+  in the store) matches on key names. Redaction is the store's: a reporter
+  sends the copied context to the owner, which redacts it in `record()`. The retry schedule is
+  state on the outage buffer ("no attempt before T"), never a sleep, so an
+  unreachable owner costs one attempt per backoff step however many captures
+  happen. The queue, its locks and the retry state are rebuilt in a forked
+  child (`os.register_at_fork` plus a pid check). Exit flushes with a bounded
+  deadline (`atexit`, Celery `worker_process_shutdown`). `stapel_alerts.flush
+  (timeout) -> bool` is the test seam; `DELIVERY="sync"` is the emergency
+  switch back to the caller's thread — not the old behaviour (one attempt,
+  backoff as state, context copied, `occurred_at` added). A capture when no
+  thread can start (interpreter shutdown) is delivered inline. Do not put I/O back in `capture()`.
+- **Ownership is read from what the process serves, not from URLs.**
+  `checks.serves_report_endpoint()` walks `ROOT_URLCONF` for `ReportView`;
+  a process that serves it and resolves as a reporter under `MODE="auto"` is
+  boot warning `W004` (an error from the next minor); the fix is one line,
+  `STAPEL_ALERTS["MODE"] = "owner"` in that service. The receiver also logs once when events arrive claiming
+  its own `SERVICE`. Do not "detect" self-posting by comparing `OWNER_URL`
+  with the host's own address.
+- **The alert tables are copies, not CDN claim holders.** `Issue` and
+  `ErrorEvent` declare `CDN_EXEMPT_FIELDS` for every column that copies error
+  text (not `Issue.note`, which a person writes), so a ref quoted in a message is not a finding of core's
+  `cdn_claims_audit`. Inert on cores that predate the audit.
 - **The issue fact is emitted AFTER commit, in its own transaction.** Not in
   the ingest's atomic block, where the rest of the fleet emits. `emit` marks
   its transaction rollback-only when it fails, so emitting inside the ingest
@@ -126,6 +162,18 @@ hides a live bug behind one marked fixed, and that failure is silent.
   is the universe; a finding's absence is evidence of recovery only if the
   question was put. Closing a check that was removed from the config would
   write a lie into the tracker that the tracker then repeats forever.
+
+## For tests
+
+- Consumer tests asserting alert rows need `stapel_alerts.flush()` and
+  `django_db(transaction=True)`: delivery runs on a background thread with
+  its own database connection, which a rolled-back test transaction cannot
+  contain. A Django `TestCase` (or plain `django_db`) test asserting alert
+  rows breaks: the rows commit outside its rollback and outlive it.
+- `flush()` returns False on timeout, or when any delivery failed since the
+  previous `flush()` (even one the worker finished before the call); each
+  failure is reported once. Assert on it.
+  `DELIVERY="sync"` is not a test seam.
 
 ## What this module deliberately does NOT do
 

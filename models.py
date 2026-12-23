@@ -149,6 +149,14 @@ class Issue(models.Model):
     on every capture would put the normaliser on the failure path twice.
     """
 
+    #: Read by stapel-core's CDN claims audit (newer cores; inert on older
+    #: ones). An error message quoting a CDN ref is a copy, not a holder.
+    CDN_EXEMPT_FIELDS = {
+        "title": "error text copied from a failure; the failing entity holds the claim",
+        "culprit": "frame location copied from a trace; holds no media",
+        "normalised_trace": "normalised copy of an error trace; the failing entity holds the claim",
+    }
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
     fingerprint = models.CharField(max_length=64, unique=True, db_index=True)
@@ -235,6 +243,13 @@ class ErrorEvent(models.Model):
     an alert store that keeps a bearer token because it was in a request
     header is a breach with a nice UI.
     """
+
+    CDN_EXEMPT_FIELDS = {
+        "message": "error text copied from a failure; the failing entity holds the claim",
+        "trace": "error trace copied from a failure; the failing entity holds the claim",
+        "context": "redacted context copied from a failure; the failing entity holds the claim",
+        "request_path": "path of the request that failed; a CDN URL in it is a copy, not a claim",
+    }
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     issue = models.ForeignKey(Issue, on_delete=models.CASCADE, related_name="events")

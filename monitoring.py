@@ -402,8 +402,15 @@ def collect() -> list[Finding]:
 
 
 def report(findings: list[Finding]) -> int:
-    """File each finding as a ``kind="monitoring"`` event. Returns how many."""
+    """File each finding as a ``kind="monitoring"`` event. Returns how many.
+
+    Waits (one attempt, ``TIMEOUT_SECONDS``) for delivery, so the store holds
+    this run's findings before ``close_recovered`` reads it. The watchdog is a
+    batch job, not a caller on a failure path.
+    """
     from ._capture import capture
+    from ._delivery import flush
+    from .conf import alerts_settings
 
     filed = 0
     for finding in findings:
@@ -415,6 +422,8 @@ def report(findings: list[Finding]) -> int:
             context=finding.context(),
         ):
             filed += 1
+    if filed:
+        flush(float(alerts_settings.TIMEOUT_SECONDS))
     return filed
 
 

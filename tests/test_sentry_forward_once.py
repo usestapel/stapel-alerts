@@ -1,11 +1,12 @@
-"""The Sentry forward is at least once per stored event.
+"""A Sentry forward that is not done is made again by a re-delivery.
 
 The forward runs after the commit (``on_commit``), outside the issue lock. A
 process that dies between the commit and that hook has stored the event and
 claimed its ``event_id`` but never forwarded it; the reporter, which got no
 answer, sends it again, and the re-delivery is a duplicate. The ledger row
-remembers whether the forward ran (``forwarded_at``), and a duplicate of an
-event whose forward never ran forwards it.
+records when the forward was done (``forwarded_at``: Sentry took it, or no
+DSN is configured); a duplicate of an event whose forward is not done (never
+ran, or failed) forwards it. Nothing retries a failed forward on its own.
 """
 import json
 import uuid
@@ -84,3 +85,29 @@ def test_a_duplicate_of_an_event_capped_away_forwards_nothing(wire, monkeypatch,
     ErrorEvent.objects.all().delete()
     status, _ = wire.post(_body(event_id))
     assert status == 202 and forwarded == []
+
+
+def test_a_failed_forward_is_not_marked_done_and_the_redelivery_makes_it(wire, monkeypatch):
+    sent = []
+    answers = iter(["", "", "sentry-3"])
+
+    def _forward(event):
+        sent.append(event.message)
+        return next(answers)
+
+    monkeypatch.setattr(sentry, "forward", _forward)
+    monkeypatch.setattr(sentry, "dsn", lambda: "https://key@sentry.example.com/1")
+    event_id = str(uuid.uuid4())
+    status, _ = wire.post(_body(event_id))
+    assert status == 202 and sent == ["charge failed"]
+    assert ReceivedEvent.objects.get().forwarded_at is None
+
+    status, content = wire.post(_body(event_id))
+    assert status == 202 and json.loads(content)["duplicates"] == 1
+    assert sent == ["charge failed"] * 2
+    assert ReceivedEvent.objects.get().forwarded_at is None
+
+    wire.post(_body(event_id))
+    assert sent == ["charge failed"] * 3
+    assert ReceivedEvent.objects.get().forwarded_at is not None
+    assert ErrorEvent.objects.get().sentry_event_id == "sentry-3"

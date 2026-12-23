@@ -304,19 +304,25 @@ def _claim(source: str, event_id):
     the key exists.
 
     In a savepoint, so a duplicate leaves the caller's transaction usable.
+    Any other integrity error (an id sequence behind the rows after a
+    data-only restore) is raised: the event is not stored, and its sender
+    keeps it.
     """
+    source = _source(source)
     try:
         with transaction.atomic():
-            return ReceivedEvent.objects.create(source=_source(source), event_id=event_id).pk
+            return ReceivedEvent.objects.create(source=source, event_id=event_id).pk
     except IntegrityError:
-        return None
+        if ReceivedEvent.objects.filter(source=source, event_id=event_id).exists():
+            return None
+        raise
 
 
 def _forward_unforwarded(source: str, event_id) -> None:
-    """A duplicate of a key whose Sentry forward never ran (the process died
-    between the commit and the post-commit hook): forward it now, after
-    this transaction commits. At least once: two concurrent duplicates may
-    both forward."""
+    """A duplicate of a key whose Sentry forward is not done (the process
+    died between the commit and the post-commit hook, or the forward
+    failed): forward it now, after this transaction commits. Two concurrent
+    duplicates may both forward."""
     row = (
         ReceivedEvent.objects.filter(
             source=_source(source), event_id=event_id, forwarded_at__isnull=True
@@ -334,8 +340,8 @@ def _forward_unforwarded(source: str, event_id) -> None:
         return
 
     def _run():
-        _export_to_sentry(event.issue, event)
-        _mark_forwarded(claim)
+        if _export_to_sentry(event.issue, event):
+            _mark_forwarded(claim)
 
     transaction.on_commit(_run)
 
@@ -390,8 +396,10 @@ def _cap_events(issue: Issue, keep: int) -> None:
         ErrorEvent.objects.filter(id__in=ids).delete()
 
 
-def _export_to_sentry(issue: Issue, event: ErrorEvent) -> None:
+def _export_to_sentry(issue: Issue, event: ErrorEvent) -> bool:
     """Forward to Sentry when a DSN is configured, and store the id back.
+    Whether the forward is done: True when Sentry took it or no DSN is
+    configured, False when it failed (a re-delivery forwards it again).
 
     Storing locally is never conditional on this. The interface is the same
     whether or not Sentry is connected — that is the whole premise of this
@@ -399,18 +407,20 @@ def _export_to_sentry(issue: Issue, event: ErrorEvent) -> None:
     outside any lock; the ids are written back by key, not by a re-save of
     rows another store may have moved since.
     """
-    from .sentry import forward
+    from .sentry import dsn, forward
 
     try:
         sentry_id = forward(event)
         if not sentry_id:
-            return
+            return not dsn()
         event.sentry_event_id = sentry_id
         issue.sentry_event_id = sentry_id
         ErrorEvent.objects.filter(pk=event.pk).update(sentry_event_id=sentry_id)
         Issue.objects.filter(pk=issue.pk).update(sentry_event_id=sentry_id)
+        return True
     except Exception:
         logger.warning("alerts: the Sentry forward failed", exc_info=True)
+        return False
 
 
 def _after_record(
@@ -418,14 +428,14 @@ def _after_record(
 ) -> None:
     """The Sentry forward, metrics, notifications and the comm fact, after
     commit: no network I/O runs under the issue lock. The forward is marked
-    on the ledger row (*claim*) once it ran, so a re-delivery after a lost
-    hook forwards it (``_forward_unforwarded``)."""
+    on the ledger row (*claim*) once it is done, so a re-delivery after a
+    lost hook or a failed forward forwards it (``_forward_unforwarded``)."""
     from .metrics import observe_event
     from .notify import notify_issue
 
     def _run():
-        _export_to_sentry(issue, event)
-        _mark_forwarded(claim)
+        if _export_to_sentry(issue, event):
+            _mark_forwarded(claim)
         try:
             observe_event(issue, created=created)
             notify_issue(issue, event, created=created, regressed=regressed)

@@ -192,6 +192,13 @@ def _run(state: _State) -> None:
     # Anything this thread logs while delivering must not be captured: it
     # would enqueue an alert about failing to deliver alerts, forever.
     _reentrant.busy = True
+    try:
+        _loop(state)
+    finally:
+        _close_connections()
+
+
+def _loop(state: _State) -> None:
     from .transport import buffer, retry_timer_armed
 
     while True:
@@ -243,7 +250,7 @@ def _run(state: _State) -> None:
             continue
         ok = False
         try:
-            ok = _deliver(incoming)
+            ok = _deliver(state, incoming)
         except Exception:
             logger.warning("alerts: delivery failed", exc_info=True)
         finally:
@@ -255,20 +262,36 @@ def _run(state: _State) -> None:
                 state.cv.notify_all()
 
 
-def _deliver(incoming: list[dict]) -> bool:
+def _deliver(state: _State, incoming: list[dict]) -> bool:
     from .transport import deliver, resolve_mode
 
     if resolve_mode() != "owner":
         return deliver(incoming, respect_backoff=False)
     from django.db import close_old_connections
 
-    # This thread's connection outlives any request; give it the same
-    # lifecycle a request would.
+    # This thread's connection outlives any request: CONN_MAX_AGE between
+    # batches, and given back as soon as the queue is empty, so an idle
+    # worker holds no backend however long the process lives.
     close_old_connections()
     try:
         return deliver(incoming, respect_backoff=False)
     finally:
-        close_old_connections()
+        with state.cv:
+            idle = not state.items
+        if idle:
+            _close_connections()
+        else:
+            close_old_connections()
+
+
+def _close_connections() -> None:
+    """Close this thread's database connections, if it opened any."""
+    try:
+        from django.db import connections
+
+        connections.close_all()
+    except Exception:
+        logger.debug("alerts: closing the worker's connections failed", exc_info=True)
 
 
 def flush(timeout: float = 2.0) -> bool:

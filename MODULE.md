@@ -118,7 +118,9 @@ hides a live bug behind one marked fixed, and that failure is silent.
   `alerts_dropped_total` and the digest, one throttled WARNING) and returns.
   One daemon thread per process delivers in both modes, with the re-entrancy
   flag raised (an ERROR logged while delivering files nothing) and, in owner
-  mode, `close_old_connections()` around the store. The retry schedule is
+  mode, `close_old_connections()` around the store; the worker's own
+  connection is closed as soon as the queue is empty and when the worker
+  stops, so an idle process holds no backend whatever `CONN_MAX_AGE` says. The retry schedule is
   state on the outage buffer ("no attempt before T"), never a sleep, so an
   unreachable owner costs one attempt per backoff step however many captures
   happen. The queue, its locks and the retry state are rebuilt in a forked
